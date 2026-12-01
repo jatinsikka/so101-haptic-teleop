@@ -114,6 +114,7 @@ struct Shared {
   std::atomic<bool> tracking_on{true};     // [h]
   std::atomic<double> cbf_gain{10.0};      // Up/Down
   std::atomic<double> cbf_alpha{3.33};     // Left/Right, [1]-[5] = K/alpha presets
+  std::atomic<int> park_requests{0};       // [p]: +1 per press; touch_node sends /leader/park
 };
 
 }  // namespace touch

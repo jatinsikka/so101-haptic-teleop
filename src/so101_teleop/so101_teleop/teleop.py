@@ -4,13 +4,16 @@
   - won't start if the target is > engage_tolerance_rad from the real arm (no lunges)
   - rate-limits each joint goal (max_step_rad per tick)
   - stops sending if the Touch goes quiet (stale_timeout_s): the follower holds
+  - /leader/park (key [p] in the Touch window, button released): walks the arm to rest_pose
+    at park_step_rad per tick. Pressing button 1 cancels it
 
-Subscribes  /leader/joint_states (5 joints by name), /leader/engaged (Bool),
+Subscribes  /leader/joint_states (5 joints by name), /leader/engaged (Bool), /leader/park (Empty),
             /follower/joint_states, /hapkit/gripper_cmd (Float64 rad, if gripper_source = hapkit)
 Publishes   /follower/joint_commands  6 goals, JOINTS order
 
 Parameters  rate_hz 50 | max_step_rad 0.02 (= 1 rad/s) | engage_tolerance_rad 0.3
             stale_timeout_s 0.25 | gripper_source "hold" or "hapkit"
+            rest_pose (6 rad, folded) | park_step_rad 0.01 (= 0.5 rad/s)
 """
 
 import time
@@ -19,11 +22,12 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Float64
+from std_msgs.msg import Bool, Empty, Float64
 
 from so101_teleop.arm import JOINTS, LIMITS
 
 GRIPPER = 5  # index of the gripper in JOINTS
+REST_POSE = [0.0, -1.72, 1.55, 1.27, -1.54, 0.38]  # folded, sitting on its base (read off the real arm)
 
 
 class Teleop(Node):
@@ -34,6 +38,9 @@ class Teleop(Node):
         self.engage_tol = float(self.declare_parameter("engage_tolerance_rad", 0.3).value)
         self.stale_s = float(self.declare_parameter("stale_timeout_s", 0.25).value)
         self.gripper_source = self.declare_parameter("gripper_source", "hold").value
+        self.rest = np.clip(np.array(self.declare_parameter("rest_pose", REST_POSE).value, dtype=float),
+                            LIMITS[:, 0], LIMITS[:, 1])
+        self.park_step = float(self.declare_parameter("park_step_rad", 0.01).value)
 
         self.leader = None        # (5,) arm target from the Touch
         self.leader_t = 0.0
@@ -42,10 +49,12 @@ class Teleop(Node):
         self.hapkit_grip = None
         self.goal = None          # (6,) last goal sent
         self.active = False       # True between an accepted engage and the next release
+        self.parking = False      # walking to rest_pose
 
         self.create_subscription(JointState, "/leader/joint_states", self.on_leader, 10)
         self.create_subscription(Bool, "/leader/engaged", self.on_engaged, 10)
         self.create_subscription(JointState, "/follower/joint_states", self.on_follower, 10)
+        self.create_subscription(Empty, "/leader/park", self.on_park, 10)
         if self.gripper_source == "hapkit":
             self.create_subscription(Float64, "/hapkit/gripper_cmd", self.on_hapkit, 10)
         self.pub = self.create_publisher(JointState, "/follower/joint_commands", 10)
@@ -71,16 +80,26 @@ class Teleop(Node):
     def on_hapkit(self, msg):
         self.hapkit_grip = msg.data
 
+    def on_park(self, _msg):
+        if not self.active:  # the key only works released, but check anyway
+            self.parking = True
+            self.get_logger().info("parking: walking to the rest pose (button 1 cancels)")
+
     # ---- control law
     def loop(self):
         if self.leader is None or self.follower is None:
             return
         fresh = time.monotonic() - self.leader_t < self.stale_s
+        if self.engaged and fresh and self.parking:
+            self.parking = False
+            self.get_logger().info("parking cancelled (button 1)")
         if not (self.engaged and fresh):
             if self.active:
                 self.get_logger().info("released (or Touch quiet): follower holds")
             self.active = False
-            return  # send nothing: the follower holds its last goal
+            if self.parking:
+                self.park()
+            return  # otherwise send nothing: the follower holds its last goal
 
         if not self.active:  # engage: only if the Touch's target starts where the real arm is
             err = np.abs(self.leader - self.follower[:5])
@@ -101,11 +120,23 @@ class Teleop(Node):
         target = np.clip(target, LIMITS[:, 0], LIMITS[:, 1])
         # rate limit relative to the last goal: smooth even if the target jumps
         self.goal = self.goal + np.clip(target - self.goal, -self.max_step, self.max_step)
+        self.send(self.goal)
 
+    def park(self):
+        """One step toward the rest pose, slower than teleop."""
+        if self.goal is None:
+            self.goal = self.follower.copy()
+        self.goal = self.goal + np.clip(self.rest - self.goal, -self.park_step, self.park_step)
+        self.send(self.goal)
+        if np.abs(self.rest - self.goal).max() < 1e-6:
+            self.parking = False
+            self.get_logger().info("parked: safe to Ctrl+C")
+
+    def send(self, goal):
         msg = JointState()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.name = JOINTS
-        msg.position = self.goal.tolist()
+        msg.position = goal.tolist()
         self.pub.publish(msg)
 
 

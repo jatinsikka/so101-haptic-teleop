@@ -23,6 +23,7 @@ Click the window once so it gets the keys. Every change pops up on screen and pr
 | `c` | mode: **OFF → IMPEDANCE → CBF** (wall turns grey / red / blue) | button released |
 | `f` | CBF filter on the arm in **every** mode (the paper's user-study setup) | button released |
 | `h` | rubber band (tracking force) on/off | button released |
+| `p` | park: the real arm walks to its folded rest pose at 0.5 rad/s (button 1 cancels). Do it before Ctrl+C | button released |
 | `↑` / `↓` | K × / ÷ 1.25 (how fast the arm chases your hand), 1–30 /s | anytime |
 | `→` / `←` | α × / ÷ 1.25 (how fast it may approach the wall), 0.5–100 /s | anytime |
 | `1`–`5` | K/α = 0.5 / 1 / 2 / 3 / 5 (sets α = K / ratio) | anytime |

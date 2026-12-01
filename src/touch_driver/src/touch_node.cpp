@@ -14,6 +14,7 @@
 
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
@@ -40,6 +41,7 @@ class TouchRos : public rclcpp::Node {
 
     pub_q_ = create_publisher<sensor_msgs::msg::JointState>("/leader/joint_states", 10);
     pub_engaged_ = create_publisher<std_msgs::msg::Bool>("/leader/engaged", 10);
+    pub_park_ = create_publisher<std_msgs::msg::Empty>("/leader/park", 10);
     pub_force_ = create_publisher<std_msgs::msg::Float64MultiArray>("/touch/force", 10);
     pub_metrics_ = create_publisher<std_msgs::msg::Float64MultiArray>("/touch/metrics", 100);
     sub_follower_ = create_subscription<sensor_msgs::msg::JointState>(
@@ -186,6 +188,12 @@ class TouchRos : public rclcpp::Node {
     std_msgs::msg::Float64MultiArray f;
     f.data.assign(s.force.begin(), s.force.end());
     pub_force_->publish(f);
+
+    const int park = shared_.park_requests.load();  // [p] pressed since the last tick
+    if (park != park_sent_) {
+      park_sent_ = park;
+      pub_park_->publish(std_msgs::msg::Empty());
+    }
   }
 
   void log_status() {
@@ -209,6 +217,8 @@ class TouchRos : public rclcpp::Node {
   touch::RobotModel model_;
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr pub_q_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_engaged_;
+  rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr pub_park_;
+  int park_sent_ = 0;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_force_, pub_metrics_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr sub_follower_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_clear_;

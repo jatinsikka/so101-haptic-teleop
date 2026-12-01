@@ -507,7 +507,7 @@ struct HapticApp::Impl {
     toast = new cLabel(big_font);
     toast->setShowEnabled(false);
     camera->m_frontLayer->addChild(toast);
-    help->setText("button 1 = engage  |  released: [c] mode OFF/IMPEDANCE/CBF  [f] filter always  [h] rubber band  |  "
+    help->setText("button 1 = engage  |  released: [c] mode OFF/IMPEDANCE/CBF  [f] filter always  [h] rubber band  [p] park arm  |  "
                   "anytime: Up/Down K  Left/Right alpha  [1]-[5] K/alpha 0.5/1/2/3/5  |  [q] quit");
   }
 
@@ -656,7 +656,7 @@ struct HapticApp::Impl {
     }
 
     // Only while released (switching mid-contact could step the force).
-    if (key != GLFW_KEY_C && key != GLFW_KEY_F && key != GLFW_KEY_H) return;
+    if (key != GLFW_KEY_C && key != GLFW_KEY_F && key != GLFW_KEY_H && key != GLFW_KEY_P) return;
     if (self->engaged_now) {
       self->announce("release button 1 first");
       return;
@@ -664,6 +664,9 @@ struct HapticApp::Impl {
     if (key == GLFW_KEY_C) {  // OFF -> IMPEDANCE -> CBF -> OFF
       sh.mode = (sh.mode + 1) % 3;
       self->announce_mode();
+    } else if (key == GLFW_KEY_P) {  // teleop walks the arm to its rest pose; button 1 cancels
+      ++sh.park_requests;
+      self->announce("parking the arm (press button 1 to cancel)");
     } else if (key == GLFW_KEY_F) {
       sh.filter_always = !sh.filter_always;
       self->announce(std::string("CBF filter in every mode: ") + (sh.filter_always ? "ON" : "OFF"));

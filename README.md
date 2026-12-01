@@ -49,7 +49,7 @@ ros2 run so101_teleop release COM3                                     # torque 
 | `wall_mode` | impedance | start in `off`, `impedance` or `cbf` (key `c` cycles) |
 | `p_gain`, `d_gain`, `torque_limit` | profile | servo overrides, e.g. `d_gain:=12` |
 
-Keys in the window: `c` mode, `f` filter always, `h` rubber band, `↑↓` K, `←→` α, `1`–`5` K/α, `q` quit
+Keys in the window: `c` mode, `f` filter always, `h` rubber band, `p` park the arm (before Ctrl+C), `↑↓` K, `←→` α, `1`–`5` K/α, `q` quit
 ([full list](src/touch_driver/README.md#run)).
 On Ctrl+C the follower keeps holding its pose. Servo gains stay in the servos until the next launch or power-off.
 
