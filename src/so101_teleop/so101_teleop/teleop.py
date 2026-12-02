@@ -2,18 +2,18 @@
 
   - forwards the Touch target ONLY while /leader/engaged is true
   - won't start if the target is > engage_tolerance_rad from the real arm (no lunges)
-  - rate-limits each joint goal (max_step_rad per tick)
+  - rate-limits each joint goal (max_speed rad/s): a backstop, touch_node limits first
   - stops sending if the Touch goes quiet (stale_timeout_s): the follower holds
   - /leader/park (key [p] in the Touch window, button released): walks the arm to rest_pose
-    at park_step_rad per tick. Pressing button 1 cancels it
+    at park_speed rad/s. Pressing button 1 cancels it
 
 Subscribes  /leader/joint_states (5 joints by name), /leader/engaged (Bool), /leader/park (Empty),
             /follower/joint_states, /hapkit/gripper_cmd (Float64 rad, if gripper_source = hapkit)
 Publishes   /follower/joint_commands  6 goals, JOINTS order
 
-Parameters  rate_hz 50 | max_step_rad 0.02 (= 1 rad/s) | engage_tolerance_rad 0.3
+Parameters  rate_hz 100 | max_speed 3.0 rad/s | engage_tolerance_rad 0.3
             stale_timeout_s 0.25 | gripper_source "hold" or "hapkit"
-            rest_pose (6 rad, folded) | park_step_rad 0.01 (= 0.5 rad/s)
+            rest_pose (6 rad, folded) | park_speed 0.5 rad/s
 """
 
 import time
@@ -24,7 +24,7 @@ from rclpy.node import Node
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Empty, Float64
 
-from so101_teleop.arm import JOINTS, LIMITS
+from so101_teleop.arm import JOINTS, LIMITS, fine_timers
 
 GRIPPER = 5  # index of the gripper in JOINTS
 REST_POSE = [0.0, -1.72, 1.55, 1.27, -1.54, 0.38]  # folded, sitting on its base (read off the real arm)
@@ -33,14 +33,15 @@ REST_POSE = [0.0, -1.72, 1.55, 1.27, -1.54, 0.38]  # folded, sitting on its base
 class Teleop(Node):
     def __init__(self):
         super().__init__("teleop")
-        self.rate_hz = float(self.declare_parameter("rate_hz", 50.0).value)
-        self.max_step = float(self.declare_parameter("max_step_rad", 0.02).value)
+        fine_timers()
+        self.rate_hz = float(self.declare_parameter("rate_hz", 100.0).value)
+        self.max_step = float(self.declare_parameter("max_speed", 3.0).value) / self.rate_hz  # rad per tick
         self.engage_tol = float(self.declare_parameter("engage_tolerance_rad", 0.3).value)
         self.stale_s = float(self.declare_parameter("stale_timeout_s", 0.25).value)
         self.gripper_source = self.declare_parameter("gripper_source", "hold").value
         self.rest = np.clip(np.array(self.declare_parameter("rest_pose", REST_POSE).value, dtype=float),
                             LIMITS[:, 0], LIMITS[:, 1])
-        self.park_step = float(self.declare_parameter("park_step_rad", 0.01).value)
+        self.park_step = float(self.declare_parameter("park_speed", 0.5).value) / self.rate_hz
 
         self.leader = None        # (5,) arm target from the Touch
         self.leader_t = 0.0

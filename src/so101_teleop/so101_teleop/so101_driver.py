@@ -4,8 +4,8 @@ Publishes   joint_states    JointState  JOINTS order; position rad, velocity rad
 Subscribes  joint_commands  JointState  6 positions rad, JOINTS order; NaN = torque off (limp)
 Topics are relative, so the namespace applies (/follower/joint_states).
 
-Parameters  port "COM3" | rate_hz 50 | can_move false (= never writes) | hold_on_start
-            p_gain, d_gain, speed, torque_limit (-1 = leave as is) | release_on_exit
+Parameters  port "COM3" | rate_hz 100 | can_move false (= never writes) | hold_on_start
+            p_gain, d_gain, speed, accel, torque_limit (-1 = leave as is) | release_on_exit
 
 Only the timer touches the serial port; the subscriber just stores the latest command.
 """
@@ -15,18 +15,20 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 
-from so101_teleop.arm import JOINTS, MAX_TEMP_C, Arm
+from so101_teleop.arm import JOINTS, MAX_TEMP_C, Arm, fine_timers
 
 
 class So101Driver(Node):
     def __init__(self):
         super().__init__("so101_driver")
         port = self.declare_parameter("port", "COM3").value
-        rate_hz = float(self.declare_parameter("rate_hz", 50.0).value)
+        fine_timers()
+        rate_hz = float(self.declare_parameter("rate_hz", 100.0).value)
+        self.temp_every = max(1, int(rate_hz))  # overheat check once a second
         self.can_move = bool(self.declare_parameter("can_move", False).value)
         hold_on_start = bool(self.declare_parameter("hold_on_start", False).value)
         gains = {k: int(self.declare_parameter(k, -1).value)
-                 for k in ("p_gain", "d_gain", "speed", "torque_limit")}
+                 for k in ("p_gain", "d_gain", "speed", "accel", "torque_limit")}
         self.release_on_exit = bool(self.declare_parameter("release_on_exit", False).value)
 
         self.arm = Arm(port, can_move=self.can_move)  # can_move=False: every write is a no-op
@@ -70,7 +72,7 @@ class So101Driver(Node):
 
         # 2. overheat check ~1/s -> stop obeying (servos hold their last goal)
         self.ticks += 1
-        if self.can_move and self.ticks % 50 == 0 and not self.overheated:
+        if self.can_move and self.ticks % self.temp_every == 0 and not self.overheated:
             try:
                 temps = self.arm.temperatures()
                 if max(temps) >= MAX_TEMP_C:

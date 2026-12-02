@@ -50,6 +50,9 @@ target_link_libraries(touch_node
   touch_haptics so101_kinematics
   rclcpp::rclcpp
   ${sensor_msgs_TARGETS} ${std_msgs_TARGETS} ${std_srvs_TARGETS})
+if(WIN32)
+  target_link_libraries(touch_node winmm)
+endif()
 
 # ---- tests: no device, no ROS. Run them from install\lib\touch_driver\.
 add_executable(test_haptic_math test/test_haptic_math.cpp)

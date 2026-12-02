@@ -45,9 +45,9 @@ ros2 run so101_teleop release COM3                                     # torque 
 |---|---|---|
 | `move` | false | true = the real arm may move |
 | `enable_force` | false | true = the Touch may push |
-| `fast` | false | true = 3 rad/s, servo P 24 / D 16 (normal: 1 rad/s, P 16 / D 32) |
+| `fast` | false | true = 4 rad/s, servo P 28 / D 24, accel 254 (normal: 2 rad/s, P 24 / D 32, accel 100) |
 | `wall_mode` | impedance | start in `off`, `impedance` or `cbf` (key `c` cycles) |
-| `p_gain`, `d_gain`, `torque_limit` | profile | servo overrides, e.g. `d_gain:=12` |
+| `p_gain`, `d_gain`, `accel`, `torque_limit` | profile | servo overrides, e.g. `p_gain:=32 accel:=60` |
 
 Keys in the window: `c` mode, `f` filter always, `h` rubber band, `p` park the arm (before Ctrl+C), `↑↓` K, `←→` α, `1`–`5` K/α, `q` quit
 ([full list](src/touch_driver/README.md#run)).

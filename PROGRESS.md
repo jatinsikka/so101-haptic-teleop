@@ -41,6 +41,7 @@
 | 11-16 | stiffer contact: 1.5 N, 50 N/s, wall damping 1.5 | 400 N/m is already the Touch's max |
 | 11-16 | removed the contact tap and the tip-control option | unused; tip control made the arm jittery |
 | 11-16 | Phase 1 of the paper demo: modes OFF / IMPEDANCE / CBF, `f` filter always, rubber band (eq. 8), live K and α, floor backstop | the paper's three conditions + its K/α result, live |
+| 12-01 | 1 ms Windows timers, driver + teleop at 100 Hz, teleop cap above the Touch limit, servo P 24 / D 32 / accel 100 | arm was jerky + slow: 50 Hz loops fired every 15/31 ms (std 7 ms -> 0.6 ms); teleop capped at 1 rad/s under the Touch's 2 |
 | 11-16 | IMPEDANCE leaves the arm free; old proxy and follower-feedback spring removed | shows the paper's point (impedance needs a violation); the rubber band replaces the feedback spring |
 | 11-16 | harder wall: 2.5 N, 200 N/s slew, wall damping 2.5 (caps 2.5 N, 4 N·s/m, 200 N/s) | 400 N/m is the Touch max; at 1.5 N / 50 N/s the spring saturated at 4 mm and took 30 ms to rise |
 | next | Phase 2: joint-space QP (eq. 22) with joint speed + position limits | the paper's IK-QP, minus the wheel constraint |

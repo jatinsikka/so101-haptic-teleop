@@ -20,6 +20,11 @@
 
 #include <thread>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <timeapi.h>  // timeBeginPeriod: 1 ms timers (default 15.6 ms makes 100 Hz run at 64 Hz)
+#endif
+
 #include "touch_driver/haptics.hpp"
 #include "touch_driver/kinematics.hpp"
 #include "touch_driver/shared.hpp"
@@ -226,6 +231,9 @@ class TouchRos : public rclcpp::Node {
 };
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  timeBeginPeriod(1);
+#endif
   rclcpp::init(argc, argv);
   touch::Shared shared;
   int code = 0;

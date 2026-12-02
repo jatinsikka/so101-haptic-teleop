@@ -24,9 +24,13 @@ Push-Location C:\pixi_ws   # the pixi env's activation uses the current dir
 (& "$env:LOCALAPPDATA\pixi\bin\pixi.exe" shell-hook -s powershell) -join "`n" | Invoke-Expression
 Pop-Location
 
-# Smart App Control once blocked pixi's cmake.exe (WinError 4551): colcon uses Visual Studio's if present
+# colcon uses pixi's cmake (it finds OpenSSL etc.). Visual Studio's only if Smart App Control blocks pixi's
+# (WinError 4551). Switching cmake on an existing build: delete build\<package> first, or configure fails.
+Remove-Item Env:CMAKE_COMMAND -ErrorAction SilentlyContinue
+$pixiCmakeOk = $false
+try { & cmake --version *> $null; $pixiCmakeOk = ($LASTEXITCODE -eq 0) } catch {}
 $vscmake = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-if ($vs -and (Test-Path $vscmake)) { $env:CMAKE_COMMAND = $vscmake }
+if (-not $pixiCmakeOk -and $vs -and (Test-Path $vscmake)) { $env:CMAKE_COMMAND = $vscmake }
 
 . C:\pixi_ws\ros2-windows\local_setup.ps1 2>$null   # silences the harmless RTI Connext warning
 if (Test-Path "$PSScriptRoot\install\local_setup.ps1") {

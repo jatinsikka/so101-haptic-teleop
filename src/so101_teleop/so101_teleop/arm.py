@@ -12,11 +12,19 @@ Changes from sim2real/arm.py:
 """
 
 import math
+import sys
 
 import numpy as np
 from scservo_sdk import (COMM_SUCCESS, GroupSyncRead, GroupSyncWrite, PacketHandler,
                          PortHandler, SCS_HIBYTE, SCS_LOBYTE)
 from serial import SerialException
+
+
+def fine_timers():
+    """Windows timers tick every 15.6 ms, so a 50 Hz loop fires at 15/31 ms (jerky arm). Ask for 1 ms."""
+    if sys.platform == "win32":
+        import ctypes
+        ctypes.WinDLL("winmm").timeBeginPeriod(1)
 
 BAUD = 1_000_000
 JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
