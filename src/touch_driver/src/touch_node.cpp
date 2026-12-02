@@ -8,6 +8,8 @@
 //                               |F| N, K 1/s, alpha 1/s, CBF filter on 0/1]
 //                              h = height of the tool tip above the wall (< 0 = inside)
 //   sub  /follower/joint_states
+//        /perception/obstacles   [id, x, y, r, z_top] per obstacle (so101_perception): extra CBF barriers
+//        /follower/temperatures  6 servo temperatures [C] (shown in the window)
 //   srv  /touch/clear_fault
 // Threads: main = window, ROS spin thread, CHAI3D haptic thread. Shared via shared.hpp.
 #include <rclcpp/rclcpp.hpp>
@@ -52,6 +54,15 @@ class TouchRos : public rclcpp::Node {
     sub_follower_ = create_subscription<sensor_msgs::msg::JointState>(
         "/follower/joint_states", rclcpp::SensorDataQoS(),
         [this](sensor_msgs::msg::JointState::ConstSharedPtr m) { on_follower(*m); });
+    sub_obstacles_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+        "/perception/obstacles", 10, [this](std_msgs::msg::Float64MultiArray::ConstSharedPtr m) { on_obstacles(*m); });
+    sub_temps_ = create_subscription<std_msgs::msg::Float64MultiArray>(
+        "/follower/temperatures", 10, [this](std_msgs::msg::Float64MultiArray::ConstSharedPtr m) {
+          if (m->data.size() < 6) return;
+          std::lock_guard<std::mutex> lk(shared_.from_ros_mtx);
+          for (int i = 0; i < 6; ++i) shared_.from_ros.temps[i] = m->data[i];
+          shared_.from_ros.temps_stamp = touch::Clock::now();
+        });
     srv_clear_ = create_service<std_srvs::srv::Trigger>(
         "/touch/clear_fault", [this](std_srvs::srv::Trigger::Request::ConstSharedPtr, std_srvs::srv::Trigger::Response::SharedPtr res) {
           std::lock_guard<std::mutex> lk(shared_.from_ros_mtx);
@@ -123,6 +134,9 @@ class TouchRos : public rclcpp::Node {
 
     c.tracking_enabled = declare_parameter("tracking.enabled", c.tracking_enabled);
     c.tracking_stiffness = num("tracking.stiffness", c.tracking_stiffness, 0.0, kHardMaxStiffness_N_per_m);
+    c.obstacles_enabled = declare_parameter("obstacles.enabled", c.obstacles_enabled);
+    c.obstacle_margin = num("obstacles.margin", c.obstacle_margin, 0.0, 0.10);
+    c.gripper_radius = num("obstacles.gripper_radius", c.gripper_radius, 0.0, 0.08);
     c.reach_enabled = declare_parameter("reach.enabled", c.reach_enabled);
     c.reach_stiffness = num("reach.stiffness", c.reach_stiffness, 0.0, kHardMaxStiffness_N_per_m);
     c.watchdog_s = num("follower_watchdog_s", c.watchdog_s, 0.02, 1.0);
@@ -136,6 +150,22 @@ class TouchRos : public rclcpp::Node {
                 c.enable_force ? "ENABLED" : "DISABLED (zero force only)", c.max_force_N, c.map.scale, c.map.sign[0],
                 c.map.sign[1], c.map.sign[2], mode_name(c.mode), c.cbf_gain, c.cbf_alpha,
                 c.filter_always ? "on" : "off", c.tracking_enabled ? "on" : "off");
+  }
+
+  // 5 numbers per obstacle. Anything odd (NaN, huge, below the table) is skipped, not trusted.
+  void on_obstacles(const std_msgs::msg::Float64MultiArray& m) {
+    std::array<touch::Cylinder, touch::kMaxObstacles> obs{};
+    int n = 0;
+    for (size_t k = 0; k + 5 <= m.data.size() && n < touch::kMaxObstacles; k += 5) {
+      const touch::Cylinder c{m.data[k + 1], m.data[k + 2], m.data[k + 3], m.data[k + 4]};
+      const bool ok = std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.r) && std::isfinite(c.z_top) &&
+                      c.r > 0.0 && c.r < 0.3 && c.z_top > 0.0 && c.z_top < 0.5 && std::hypot(c.x, c.y) < 1.0;
+      if (ok) obs[n++] = c;
+    }
+    std::lock_guard<std::mutex> lk(shared_.from_ros_mtx);
+    shared_.from_ros.obstacles = obs;
+    shared_.from_ros.n_obstacles = n;
+    shared_.from_ros.obstacles_stamp = touch::Clock::now();
   }
 
   void on_follower(const sensor_msgs::msg::JointState& m) {
@@ -226,6 +256,7 @@ class TouchRos : public rclcpp::Node {
   int park_sent_ = 0;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_force_, pub_metrics_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr sub_follower_;
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr sub_obstacles_, sub_temps_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_clear_;
   rclcpp::TimerBase::SharedPtr timer_pub_, timer_log_;
 };

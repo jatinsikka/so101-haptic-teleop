@@ -5,6 +5,7 @@
 // Haptic thread only try_lock()s; on a miss it reuses last tick's copy. It never waits.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -17,6 +18,9 @@
 namespace touch {
 
 using Clock = std::chrono::steady_clock;
+
+constexpr int kMaxObstacles = 8;  // from the camera; more are ignored
+constexpr double kTempWarnC = 48, kTempStopC = 55;  // servo temperatures, same as so101_teleop/arm.py
 
 // Virtual fixture modes = the paper's three study conditions (Bloom et al., IEEE ToH 2026). Key [c] cycles.
 enum class FixtureMode : int {
@@ -57,6 +61,11 @@ struct Config {
   // ---- other forces
   bool tracking_enabled = true;      // [h]: eq. 8 "rubber band" from the hand to the robot
   double tracking_stiffness = 15.0;  // N/m at the stylus (the paper's Kp)
+
+  // ---- obstacles from the camera (/perception/obstacles): extra CBF barriers, wherever the filter runs
+  bool obstacles_enabled = true;     // [o]
+  double obstacle_margin = 0.02;     // m: extra gap kept between the gripper and each cylinder
+  double gripper_radius = 0.03;      // m: half the gripper's width around its wrist -> tip line (jaws included)
   bool reach_enabled = true;   // spring toward what the arm can reach
   double reach_stiffness = 100.0;
 
@@ -80,6 +89,11 @@ struct FromRos {
   Clock::time_point stamp{};
   bool have_follower = false;
   bool clear_fault = false;
+  std::array<Cylinder, kMaxObstacles> obstacles{};
+  int n_obstacles = 0;
+  Clock::time_point obstacles_stamp{};  // last /perception/obstacles
+  std::array<double, 6> temps{};        // servo temperatures [C], JOINTS order (6 = gripper)
+  Clock::time_point temps_stamp{};
 };
 
 // haptic -> ROS + graphics (one tick's snapshot)
@@ -92,7 +106,13 @@ struct HapticState {
   bool tracking_on = false;
   bool hand_in_wall = false;   // the hand is past the wall (impedance force zone)
   bool at_floor = false;       // the floor backstop is holding the arm
-  double cbf_removed = 0;      // speed the filter removed toward the wall [m/s, arm side]; > 0 = active
+  double cbf_removed = 0;      // speed the filter removed [m/s, arm side]; > 0 = active
+  std::array<Cylinder, kMaxObstacles> obstacles{};  // as used this tick (for drawing)
+  int n_obstacles = 0, n_active = 0;   // obstacles in use; barriers holding the arm back
+  double obstacles_age = -1;           // s since the last /perception/obstacles, -1 = never
+  double obstacle_h = -1;              // gripper's distance to the nearest obstacle (margin included) [m], -1 = none
+  std::array<double, 6> temps{};       // servo temperatures [C]
+  double temps_age = -1;               // s since the last reading, -1 = never
   double cbf_gain = 0, cbf_alpha = 0;  // live K and alpha [1/s]
   double f_wall = 0, f_cbf = 0, f_track = 0;  // force components [N], before the safety filter
   Fault fault_reason = Fault::kNone;
@@ -115,6 +135,7 @@ struct Shared {
   std::atomic<double> cbf_gain{10.0};      // Up/Down
   std::atomic<double> cbf_alpha{3.33};     // Left/Right, [1]-[5] = K/alpha presets
   std::atomic<int> park_requests{0};       // [p]: +1 per press; touch_node sends /leader/park
+  std::atomic<bool> obstacles_on{true};    // [o]
 };
 
 }  // namespace touch

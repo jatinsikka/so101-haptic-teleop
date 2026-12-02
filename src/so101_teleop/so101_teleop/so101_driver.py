@@ -1,6 +1,7 @@
 """so101_driver -- one SO-101 arm as a ROS node (run in a namespace, e.g. follower).
 
 Publishes   joint_states    JointState  JOINTS order; position rad, velocity rad/s, effort = load -1..1
+            temperatures    Float64MultiArray  6 servo temperatures [C], JOINTS order, 1 Hz
 Subscribes  joint_commands  JointState  6 positions rad, JOINTS order; NaN = torque off (limp)
 Topics are relative, so the namespace applies (/follower/joint_states).
 
@@ -14,8 +15,9 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
+from std_msgs.msg import Float64MultiArray
 
-from so101_teleop.arm import JOINTS, MAX_TEMP_C, Arm, fine_timers
+from so101_teleop.arm import JOINTS, MAX_TEMP_C, WARN_TEMP_C, Arm, fine_timers
 
 
 class So101Driver(Node):
@@ -43,6 +45,7 @@ class So101Driver(Node):
                 self.torque_on = [True] * 6
 
         self.pub = self.create_publisher(JointState, "joint_states", 10)
+        self.pub_temp = self.create_publisher(Float64MultiArray, "temperatures", 10)
         self.create_subscription(JointState, "joint_commands", self.on_command, 10)
         self.create_timer(1.0 / rate_hz, self.loop)
         self.get_logger().info(f"{port}: {self.arm.voltage():.1f} V | "
@@ -70,14 +73,22 @@ class So101Driver(Node):
         msg.effort = load.tolist()
         self.pub.publish(msg)
 
-        # 2. overheat check ~1/s -> stop obeying (servos hold their last goal)
+        # 2. temperatures ~1/s: published, and too hot -> stop obeying (servos hold their last goal)
         self.ticks += 1
-        if self.can_move and self.ticks % self.temp_every == 0 and not self.overheated:
+        if self.ticks % self.temp_every == 0:
             try:
                 temps = self.arm.temperatures()
-                if max(temps) >= MAX_TEMP_C:
+                self.pub_temp.publish(Float64MultiArray(data=[float(t) for t in temps]))
+                hot = JOINTS[temps.index(max(temps))]
+                if not self.can_move or self.overheated:
+                    pass  # read-only, or already stopped
+                elif max(temps) >= MAX_TEMP_C:
                     self.overheated = True
-                    self.get_logger().error(f"OVERHEAT {temps} C >= {MAX_TEMP_C}: ignoring commands (holding)")
+                    self.get_logger().error(f"OVERHEAT {temps} C >= {MAX_TEMP_C} ({hot}): ignoring commands "
+                                            f"(holding). Let it cool, then restart")
+                elif max(temps) >= WARN_TEMP_C:
+                    self.get_logger().warn(f"{hot} at {max(temps)} C (stop at {MAX_TEMP_C}): is it pushing on "
+                                           f"something? Ease off", throttle_duration_sec=3.0)
             except RuntimeError:
                 pass
 

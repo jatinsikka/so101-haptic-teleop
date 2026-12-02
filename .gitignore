@@ -3,3 +3,6 @@ install/
 log/
 camera_snapshots/
 .solution/
+__pycache__/
+*.pyc
+aruco_tag*.png

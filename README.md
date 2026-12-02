@@ -13,6 +13,7 @@ The Hapkit will drive the gripper; a wrist camera comes later.
 |---|---|
 | `touch_driver` (C++) | Touch via CHAI3D at 1 kHz: IK, fixture modes (off / impedance / CBF), forces, 3D window. [README](src/touch_driver/README.md) |
 | `so101_teleop` (Python) | servo bus (`arm.py`), follower driver, teleop, wall metrics, tools. Hapkit + camera: TODO |
+| `so101_perception` (Python) | overhead RealSense depth camera → obstacles on the table (`/perception/obstacles`). [README](src/so101_perception/README.md) |
 | `so101_description` | SO-101 URDF + meshes |
 
 ## Architecture
@@ -26,7 +27,8 @@ Touch ─1 kHz─ touch_node ── /leader/joint_states ─► teleop ── /f
 
 - **touch_node:** stylus → arm target (tracking + CBF filter + IK) → forces at the stylus.
 - **teleop:** forwards the target only while button 1 is held; refuses to start > 0.3 rad from the real arm; speed-limited.
-- **driver:** the only program on the serial port. 50 Hz, overheat stop at 55 °C.
+- **driver:** the only program on the serial port. 100 Hz. Publishes servo temperatures (shown live in the
+  Touch window); warns at 48 °C, stops at 55 °C.
 - **wall_metrics:** measures how the real arm meets the wall (overshoot, sag, approach speed, table hits).
 
 ## Run
@@ -38,6 +40,7 @@ colcon build --merge-install --cmake-args -DCMAKE_BUILD_TYPE=Release   # after e
 ros2 launch so101_teleop touch_teleop.launch.py                                   # 1. read-only: arm never moves
 ros2 launch so101_teleop touch_teleop.launch.py move:=true enable_force:=true     # 2. arm follows + forces
 ros2 launch so101_teleop touch_teleop.launch.py move:=true enable_force:=true fast:=true wall_mode:=cbf
+ros2 launch so101_teleop leader_teleop.launch.py move:=true          # SO-101 leader arm (COM5) instead of the Touch
 ros2 run so101_teleop release COM3                                     # torque off. SUPPORT THE ARM, it drops.
 ```
 
@@ -49,7 +52,12 @@ ros2 run so101_teleop release COM3                                     # torque 
 | `wall_mode` | impedance | start in `off`, `impedance` or `cbf` (key `c` cycles) |
 | `p_gain`, `d_gain`, `accel`, `torque_limit` | profile | servo overrides, e.g. `p_gain:=32 accel:=60` |
 
-Keys in the window: `c` mode, `f` filter always, `h` rubber band, `p` park the arm (before Ctrl+C), `↑↓` K, `←→` α, `1`–`5` K/α, `q` quit
+**Leader arm:** joint to joint, smoothed (8 Hz), through a **joint-space CBF** (paper eq. 22,
+`so101_teleop/cbf.py`): the wall, camera obstacles (gripper *and* forearm) and joint limits. No forces: the
+leader can't push back, so this is the "safety filter without haptics" condition. `cbf:=false` turns it off.
+The follower takes over once the leader matches its pose within 0.3 rad on every joint: start with both folded.
+
+Keys in the window: `c` mode, `f` filter always, `h` rubber band, `o` camera obstacles, `p` park the arm (before Ctrl+C), `↑↓` K, `←→` α, `1`–`5` K/α, `q` quit
 ([full list](src/touch_driver/README.md#run)).
 On Ctrl+C the follower keeps holding its pose. Servo gains stay in the servos until the next launch or power-off.
 
@@ -65,7 +73,9 @@ The paper's three conditions, then its main result. Same quick downward move eac
 4. **K/α, live** (eq. 35): `4` (K/α 3) force before the wall, `2` (1) at the wall, `1` (0.5) only after you're past it.
    Then `↑↓` and `←→` change K and α separately: higher K = the arm follows more tightly; higher α = it may
    approach the wall faster.
-5. *(Optional)* `f`: the CBF filter in every mode, which is how the paper ran its user study. OFF and IMPEDANCE now
+5. **Obstacles** (needs `ros2 run so101_perception obstacles`): put a box on the table, CBF mode. Drive the
+   gripper at it: it stops 2 cm short and slides around it, and you feel it push you aside. `o` turns them off.
+6. *(Optional)* `f`: the CBF filter in every mode, which is how the paper ran its user study. OFF and IMPEDANCE now
    also stop at the wall; only the force differs.
 
 ## Measure it

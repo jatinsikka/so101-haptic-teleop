@@ -1,6 +1,8 @@
-"""teleop -- Geomagic Touch (leader) -> SO-101 follower. IK and forces live in touch_driver.
+"""teleop -- leader -> SO-101 follower. The leader is the Geomagic Touch (IK and forces live in touch_driver)
+or the SO-101 leader arm (its joint angles, 1:1).
 
-  - forwards the Touch target ONLY while /leader/engaged is true
+  - forwards the leader's target ONLY while engaged: /leader/engaged (Touch button 1), or always
+    (engage_source "always", the leader arm: it takes over once you match the follower's pose)
   - won't start if the target is > engage_tolerance_rad from the real arm (no lunges)
   - rate-limits each joint goal (max_speed rad/s): a backstop, touch_node limits first
   - stops sending if the Touch goes quiet (stale_timeout_s): the follower holds
@@ -12,7 +14,13 @@ Subscribes  /leader/joint_states (5 joints by name), /leader/engaged (Bool), /le
 Publishes   /follower/joint_commands  6 goals, JOINTS order
 
 Parameters  rate_hz 100 | max_speed 3.0 rad/s | engage_tolerance_rad 0.3
-            stale_timeout_s 0.25 | gripper_source "hold" or "hapkit"
+            stale_timeout_s 0.25 | gripper_source "hold", "hapkit" or "leader" (the leader arm's handle)
+            engage_source "topic" (/leader/engaged) or "always"
+            smooth_hz 0 (off) | > 0: low-pass the leader's target (2 stages). For the leader arm, whose raw
+            readings arrive as a staircase; the Touch's target is already smooth
+            cbf false | true: joint-space CBF filter (cbf.py): wall + /perception/obstacles, joint limits.
+            For the leader arm; the Touch path filters in touch_node. cbf_alpha 3.33 | wall_z 0.015 (= touch.yaml)
+            obstacle_margin 0.02 | gripper_radius 0.03 | forearm_radius 0.03
             rest_pose (6 rad, folded) | park_speed 0.5 rad/s
 """
 
@@ -22,7 +30,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, Empty, Float64
+from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray
 
 from so101_teleop.arm import JOINTS, LIMITS, fine_timers
 
@@ -39,13 +47,27 @@ class Teleop(Node):
         self.engage_tol = float(self.declare_parameter("engage_tolerance_rad", 0.3).value)
         self.stale_s = float(self.declare_parameter("stale_timeout_s", 0.25).value)
         self.gripper_source = self.declare_parameter("gripper_source", "hold").value
+        self.always_engaged = self.declare_parameter("engage_source", "topic").value == "always"
+        fc = float(self.declare_parameter("smooth_hz", 0.0).value)
+        self.smooth_a = 1.0 if fc <= 0 else (1 / self.rate_hz) / (1 / self.rate_hz + 1 / (2 * np.pi * fc))
+        self.smooth = None        # [stage 1, stage 2] filtered targets
         self.rest = np.clip(np.array(self.declare_parameter("rest_pose", REST_POSE).value, dtype=float),
                             LIMITS[:, 0], LIMITS[:, 1])
         self.park_step = float(self.declare_parameter("park_speed", 0.5).value) / self.rate_hz
+        self.cbf = None
+        if self.declare_parameter("cbf", False).value:
+            from ament_index_python.packages import get_package_share_directory
+            from so101_teleop.cbf import JointCbf
+            par = lambda name, default: float(self.declare_parameter(name, default).value)
+            urdf = get_package_share_directory("so101_description") + "/urdf/so101.urdf"
+            self.cbf = JointCbf(urdf, LIMITS, alpha=par("cbf_alpha", 10 / 3), wall_z=par("wall_z", 0.015),
+                                margin=par("obstacle_margin", 0.02), gripper_radius=par("gripper_radius", 0.03),
+                                forearm_radius=par("forearm_radius", 0.03), v_max=self.max_step * self.rate_hz)
 
-        self.leader = None        # (5,) arm target from the Touch
+        self.leader = None        # (5,) arm target from the leader
+        self.leader_grip = None   # leader arm's gripper [rad], if it sends one
         self.leader_t = 0.0
-        self.engaged = False
+        self.engaged = self.always_engaged
         self.follower = None      # (6,) real arm
         self.hapkit_grip = None
         self.goal = None          # (6,) last goal sent
@@ -58,25 +80,38 @@ class Teleop(Node):
         self.create_subscription(Empty, "/leader/park", self.on_park, 10)
         if self.gripper_source == "hapkit":
             self.create_subscription(Float64, "/hapkit/gripper_cmd", self.on_hapkit, 10)
+        if self.cbf is not None:
+            self.create_subscription(Float64MultiArray, "/perception/obstacles", self.on_obstacles, 10)
         self.pub = self.create_publisher(JointState, "/follower/joint_commands", 10)
         self.create_timer(1.0 / self.rate_hz, self.loop)
         self.get_logger().info(f"teleop: max {self.max_step * self.rate_hz:.1f} rad/s per joint, "
-                               f"gripper from {self.gripper_source}")
+                               f"gripper from {self.gripper_source}"
+                               + (f" | CBF on (wall z {self.cbf.wall_z * 100:.1f} cm, alpha {self.cbf.alpha:.2f})"
+                                  if self.cbf else ""))
 
     # ---- callbacks: store only
     def on_leader(self, msg):
         q = dict(zip(msg.name, msg.position))
         if all(j in q for j in JOINTS[:5]):
             self.leader = np.array([q[j] for j in JOINTS[:5]])
+            self.leader_grip = q.get("gripper")
             self.leader_t = time.monotonic()
 
     def on_engaged(self, msg):
-        self.engaged = msg.data
+        self.engaged = msg.data or self.always_engaged
 
     def on_follower(self, msg):
         q = dict(zip(msg.name, msg.position))
         if all(j in q for j in JOINTS):
             self.follower = np.array([q[j] for j in JOINTS])
+
+    def on_obstacles(self, msg):
+        """[id, x, y, r, z_top] per obstacle. Odd values (NaN, huge) are skipped."""
+        d = np.array(msg.data, dtype=float)
+        rows = d[: len(d) // 5 * 5].reshape(-1, 5)[:, 1:]
+        ok = (np.isfinite(rows).all(axis=1) & (rows[:, 2] > 0) & (rows[:, 2] < 0.3) & (rows[:, 3] > 0)
+              & (rows[:, 3] < 0.5) & (np.hypot(rows[:, 0], rows[:, 1]) < 1.0))
+        self.cbf.obstacles = rows[ok][:8]
 
     def on_hapkit(self, msg):
         self.hapkit_grip = msg.data
@@ -105,22 +140,39 @@ class Teleop(Node):
         if not self.active:  # engage: only if the Touch's target starts where the real arm is
             err = np.abs(self.leader - self.follower[:5])
             if err.max() > self.engage_tol:
+                hint = ("move the leader arm to match the follower's pose to take over" if self.always_engaged
+                        else "is the Touch node hearing /follower/joint_states?")
                 self.get_logger().warn(
-                    f"not moving: Touch target is {err.max():.2f} rad from the real arm (joint "
-                    f"{JOINTS[int(err.argmax())]}). Is the Touch node hearing /follower/joint_states?",
-                    throttle_duration_sec=2.0)
+                    f"not moving: leader is {err.max():.2f} rad from the real arm (joint "
+                    f"{JOINTS[int(err.argmax())]}): {hint}", throttle_duration_sec=2.0)
                 return
             self.active = True
             self.goal = self.follower.copy()
-            self.get_logger().info("engaged: following the Touch")
+            self.smooth = [self.goal.copy(), self.goal.copy()]
+            self.get_logger().info("engaged: following the leader")
 
         target = self.goal.copy()
         target[:5] = self.leader
         if self.gripper_source == "hapkit" and self.hapkit_grip is not None:
             target[GRIPPER] = self.hapkit_grip
+        elif self.gripper_source == "leader" and self.leader_grip is not None:
+            target[GRIPPER] = self.leader_grip
         target = np.clip(target, LIMITS[:, 0], LIMITS[:, 1])
-        # rate limit relative to the last goal: smooth even if the target jumps
-        self.goal = self.goal + np.clip(target - self.goal, -self.max_step, self.max_step)
+        if self.smooth_a < 1.0:  # two 1st-order low-passes: smooth position AND speed
+            a, s = self.smooth_a, self.smooth
+            s[0] += a * (target - s[0])
+            s[1] += a * (s[0] - s[1])
+            target = s[1].copy()
+        if self.cbf is not None:  # arm joints: the closest safe joint speeds (cbf.py); gripper: rate limit
+            q_dot = np.clip((target[:5] - self.goal[:5]) * self.rate_hz, -self.max_step * self.rate_hz,
+                            self.max_step * self.rate_hz)
+            self.goal[:5] += self.cbf.filter(self.goal[:5], q_dot) / self.rate_hz
+            self.goal[GRIPPER] += np.clip(target[GRIPPER] - self.goal[GRIPPER], -self.max_step, self.max_step)
+            if self.cbf.last["active"]:
+                self.get_logger().info(f"CBF holding back: {', '.join(self.cbf.last['active'])}",
+                                       throttle_duration_sec=1.0)
+        else:  # rate limit relative to the last goal: smooth even if the target jumps
+            self.goal = self.goal + np.clip(target - self.goal, -self.max_step, self.max_step)
         self.send(self.goal)
 
     def park(self):

@@ -125,6 +125,123 @@ inline CbfResult cbf_filter(const Vec3& n, double h, const Vec3& u, double alpha
   return {sub(u, mul(psi, n)), -psi};
 }
 
+// ---- several barriers at once: the wall + obstacles from the camera (paper eq. 22, in task space)
+// Each barrier i gives one linear rule on u*:   grad_i . u* >= -alpha h_i
+// The safety filter is the QP   min |u* - u|^2  subject to all rules   (the closest safe command).
+// One rule: the closed form above. Several: the answer touches at most 3 of them (u has 3 numbers), so try
+// every set of 1-3 "active" rules, project u onto them, and keep the closest result that obeys every rule
+// with non-negative multipliers (KKT). A few hundred tiny solves at most: fine at 1 kHz.
+struct Barrier {
+  Vec3 grad{};    // dh/dx, unit length
+  double h = 0;   // > 0 safe, distance to the surface [m]
+};
+
+// Obstacle from the camera: a vertical cylinder standing on the table.
+struct Cylinder {
+  double x = 0, y = 0, r = 0, z_top = 0;  // arm frame [m]
+};
+
+inline Barrier plane_barrier(const Wall& w, const Vec3& p) { return {w.normal, dot(sub(p, w.point), w.normal)}; }
+
+// Distance from p to the cylinder grown by `margin` (exact outside, so the barrier is smooth around it).
+//   beside it: distance to the side    above it: height over the top    near the rim: distance to the edge
+inline Barrier cylinder_barrier(const Cylinder& c, const Vec3& p, double margin) {
+  const double dx = p[0] - c.x, dy = p[1] - c.y;
+  const double rho = std::hypot(dx, dy);
+  const Vec3 out = rho > 1e-9 ? Vec3{dx / rho, dy / rho, 0.0} : Vec3{1.0, 0.0, 0.0};  // sideways, away
+  const double dr = rho - (c.r + margin);    // > 0: beside it
+  const double dz = p[2] - (c.z_top + margin);  // > 0: above it
+  if (dr > 0 && dz > 0) {                    // past the rim, diagonally
+    const double d = std::hypot(dr, dz);
+    return {{out[0] * dr / d, out[1] * dr / d, dz / d}, d};
+  }
+  if (dr >= dz) return {out, dr};            // beside (or inside, nearest the side)
+  return {{0, 0, 1}, dz};                    // above (or inside, nearest the top)
+}
+
+// The whole gripper, not one point: the segment from the wrist A to the tip B, `radius` thick.
+// Every point on it moves with the same command velocity u (the gripper's angle is fixed within a tick),
+// so the barrier is simply the closest point's: one rule per obstacle, whatever part of the gripper is nearest.
+inline Barrier segment_cylinder_barrier(const Cylinder& c, const Vec3& A, const Vec3& B, double radius,
+                                        double margin) {
+  constexpr int kSamples = 9;  // ~1.2 cm apart on the 10 cm gripper
+  Barrier best = cylinder_barrier(c, A, radius + margin);
+  for (int i = 1; i < kSamples; ++i) {
+    const Barrier b = cylinder_barrier(c, add(A, mul(i / double(kSamples - 1), sub(B, A))), radius + margin);
+    if (b.h < best.h) best = b;
+  }
+  return best;
+}
+
+struct QpResult {
+  Vec3 u_safe{};
+  Vec3 delta{};        // u* - u: what the filter changed (-> CBF force)
+  int active = 0;      // rules holding u* back
+  bool solved = true;  // false: rules conflict (already inside two), u* = 0
+};
+
+inline QpResult cbf_qp(const Barrier* b, int m, const Vec3& u, double alpha) {
+  constexpr double kTol = 1e-9;
+  auto ok = [&](const Vec3& v) {
+    for (int i = 0; i < m; ++i)
+      if (dot(b[i].grad, v) < -alpha * b[i].h - kTol) return false;
+    return true;
+  };
+  QpResult best;
+  best.u_safe = u;
+  if (ok(u)) return best;  // already safe: untouched
+
+  double best_cost = 1e300;
+  bool found = false;
+  int idx[3];
+  // active set S: u* = u + sum lambda_j g_j, with g_j . u* = -alpha h_j for j in S  ->  G lambda = rhs
+  auto try_set = [&](int k) {
+    double G[3][3], rhs[3], lam[3];
+    for (int a = 0; a < k; ++a) {
+      for (int c = 0; c < k; ++c) G[a][c] = dot(b[idx[a]].grad, b[idx[c]].grad);
+      rhs[a] = -alpha * b[idx[a]].h - dot(b[idx[a]].grad, u);
+    }
+    // Cramer's rule (k <= 3)
+    auto det3 = [](double M[3][3], int k) {
+      if (k == 1) return M[0][0];
+      if (k == 2) return M[0][0] * M[1][1] - M[0][1] * M[1][0];
+      return M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
+             M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+    };
+    const double D = det3(G, k);
+    if (std::fabs(D) < 1e-9) return;  // parallel rules: a smaller set covers it
+    for (int a = 0; a < k; ++a) {
+      double Ga[3][3];
+      for (int r = 0; r < k; ++r)
+        for (int c = 0; c < k; ++c) Ga[r][c] = c == a ? rhs[r] : G[r][c];
+      lam[a] = det3(Ga, k) / D;
+      if (lam[a] < -kTol) return;  // that rule would pull, not push: not active
+    }
+    Vec3 v = u;
+    for (int a = 0; a < k; ++a) v = add(v, mul(lam[a], b[idx[a]].grad));
+    const double cost = dot(sub(v, u), sub(v, u));
+    if (cost < best_cost && ok(v)) {
+      best_cost = cost;
+      best.u_safe = v;
+      best.active = k;
+      found = true;
+    }
+  };
+  for (idx[0] = 0; idx[0] < m; ++idx[0]) {
+    try_set(1);
+    for (idx[1] = idx[0] + 1; idx[1] < m; ++idx[1]) {
+      try_set(2);
+      for (idx[2] = idx[1] + 1; idx[2] < m; ++idx[2]) try_set(3);
+    }
+  }
+  if (!found) {  // conflicting rules: stop
+    best.u_safe = {0, 0, 0};
+    best.solved = false;
+  }
+  best.delta = sub(best.u_safe, u);
+  return best;
+}
+
 // Past the wall the CBF removes all of u = K x gap, so its force acts like a spring of stiffness D x K.
 // K is changed live: keep D x K under the wall's hard cap whatever K is.
 inline double cbf_damping_capped(double D, double K) {

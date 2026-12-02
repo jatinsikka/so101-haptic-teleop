@@ -23,6 +23,7 @@ Click the window once so it gets the keys. Every change pops up on screen and pr
 | `c` | mode: **OFF → IMPEDANCE → CBF** (wall turns grey / red / blue) | button released |
 | `f` | CBF filter on the arm in **every** mode (the paper's user-study setup) | button released |
 | `h` | rubber band (tracking force) on/off | button released |
+| `o` | camera obstacles on/off (CBF barriers from `/perception/obstacles`) | button released |
 | `p` | park: the real arm walks to its folded rest pose at 0.5 rad/s (button 1 cancels). Do it before Ctrl+C | button released |
 | `↑` / `↓` | K × / ÷ 1.25 (how fast the arm chases your hand), 1–30 /s | anytime |
 | `→` / `←` | α × / ÷ 1.25 (how fast it may approach the wall), 0.5–100 /s | anytime |
@@ -68,6 +69,16 @@ x_cmd += u·dt               then: floor backstop -> analytic IK -> joint speed 
 | 1 (key `2`) | **at** the wall, like the impedance wall | at the wall |
 | 0.5 (key `1`) | only once your hand is **past** the wall (the paper: avoid) | 2.5 mm past |
 
+**Camera obstacles** (`so101_perception`): each obstacle is a vertical cylinder; its barrier is the distance from
+the **whole gripper** (its wrist → tip line, `obstacles.gripper_radius` 3 cm thick) to the cylinder, minus
+`obstacles.margin` (2 cm). Every point of the gripper moves with the same command, so the closest one decides.
+The forearm is not protected yet (that needs the joint-space QP). Beside it: distance to the side;
+above it: height over the top, so you can reach over it. With the wall plus obstacles there are several rules
+at once, so the filter becomes a small QP: `u* = argmin |u* − u|²` subject to every `∇hᵢ·u* ≥ −α·hᵢ`
+(`cbf_qp`; with one rule it is exactly the closed form above, and the test checks that). The force is
+`D·(u* − u)` in whatever direction the filter pushed, so you feel the obstacle like the wall.
+Obstacles act wherever the filter runs: CBF mode, or any mode with `f`. Worst case (8 obstacles) 40 µs per tick.
+
 **4. Forces** (felt at the stylus)
 - **Impedance wall** (IMPEDANCE): 400 N/m spring + damping on how far your hand is past the wall.
 - **CBF force** (CBF): `D × speed removed`, + the same damping. Past the wall it feels like a D × K spring (≤ 400 N/m).
@@ -76,12 +87,12 @@ x_cmd += u·dt               then: floor backstop -> analytic IK -> joint speed 
 - **Reach:** a spring toward what the arm can actually reach. **Damping:** light, on a 30 Hz low-passed velocity.
 
 **5. Floor backstop** (not in the paper): in every mode the commanded tip never goes below the table
-(`wall.floor_below` = 1.5 cm under the wall). OFF and IMPEDANCE still reach the table; the arm is just not driven into it.
+(`wall.floor_below` = 1.2 cm under the wall: 3 mm above the table, so the gripper never presses into it). OFF and IMPEDANCE go down to just above the table.
 
 **Differences from the paper (say this in the talk):**
-- One plane only (no spheres, no several constraints).
-- The CBF uses the closed-form solution of a one-constraint QP, in task space. The paper solves a QP over joint
-  velocities with actuator limits (eq. 22); our joint limits come after it (IK clamps + speed limit). *Phase 2.*
+- Barriers: one plane + vertical cylinders from the camera (no spheres).
+- The QP is over the commanded point's velocity (task space). The paper's is over joint velocities with
+  actuator limits (eq. 22); our joint limits come after it (IK clamps + speed limit).
 - The barrier is on the commanded arm (kinematic model, as the paper assumes); the real arm sags ~0.5–1 cm.
 - K = 10 /s instead of 1.25 /s (a fixed SO-101, not a slow mobile base). Paper's Kd ≈ 0.01 is left out of the rubber band.
 
@@ -123,6 +134,8 @@ The Touch can't render stiffer than 400 N/m, so "harder" comes from the 2.5 N ca
 | `/leader/joint_states` | JointState | 5-joint arm target, 100 Hz |
 | `/leader/engaged` | Bool | deadman: teleop moves the follower only while true |
 | `/follower/joint_states` | JointState | input: real arm |
+| `/perception/obstacles` | Float64MultiArray | input: [id, x, y, r, z_top] per obstacle (m, arm frame) |
+| `/follower/temperatures` | Float64MultiArray | input: 6 servo temperatures [C], shown top right (orange ≥ 45, red ≥ 48, stop at 55) |
 | `/touch/force` | Float64MultiArray | [fx, fy, fz] N sent to the Touch |
 | `/touch/metrics` | Float64MultiArray | [t, mode, engaged, cmd tip h, real tip h, \|F\|, K, α, filter on] per follower state; h = height above the wall (m) |
 | `/touch/clear_fault` | std_srvs/Trigger | clear a latched fault (button released) |

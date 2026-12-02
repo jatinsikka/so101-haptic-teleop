@@ -147,7 +147,10 @@ struct HapticApp::Impl {
     Vec3 p_tool{};             // tool tip of q_target
     Vec3 v_filt{};             // low-passed stylus velocity (for damping)
     double hand_depth = 0;     // how far the hand's tip is past the wall [m, arm side] (impedance force)
-    double cbf_removed = 0;    // speed the CBF filter removed toward the wall [m/s, arm side] (CBF force)
+    double cbf_removed = 0;    // speed the CBF filter removed [m/s, arm side] = |cbf_delta|
+    Vec3 cbf_delta{};          // u* - u, arm side (CBF force, eq. 23)
+    int n_obstacles = 0, n_active = 0;
+    double obstacle_h = -1;    // gripper's distance to the nearest obstacle (margin included), -1 = none
     bool filter_on = false, at_floor = false, clamped = false;
     double f_wall = 0, f_cbf = 0, f_track = 0;  // force components [N], for the window
     Vec3 F_prev{};
@@ -167,7 +170,10 @@ struct HapticApp::Impl {
   cShapeSphere *hand = nullptr, *tool = nullptr;
   cShapeLine *spring = nullptr, *force_arrow = nullptr;
   cMesh* wall_mesh = nullptr;
+  cShapeCylinder* obstacle_shapes[kMaxObstacles] = {};  // camera obstacles (orange)
+  cShapeCylinder* margin_shapes[kMaxObstacles] = {};    // + the safety margin (faint)
   cLabel *status = nullptr, *info = nullptr, *help = nullptr, *banner = nullptr;
+  cLabel* temp_labels[6] = {};        // servo temperatures, top right
   cLabel* toast = nullptr;             // big message for ~2 s after [c] or [1]-[5]
   cFontPtr big_font;
   Clock::time_point toast_until{};
@@ -243,6 +249,8 @@ struct HapticApp::Impl {
       shared.from_ros_mtx.unlock();
     }
     L.follower_live = L.in.have_follower && std::chrono::duration<double>(now - L.in.stamp).count() < cfg.watchdog_s;
+    // obstacles: the last ones the camera sent (they're static, so an old list is still the best guess)
+    L.n_obstacles = shared.obstacles_on ? std::min(L.in.n_obstacles, kMaxObstacles) : 0;
     if (L.in.clear_fault) {
       if (L.fault && !button1) {  // a still-bad reading re-latches next tick
         L.fault = false;
@@ -279,6 +287,8 @@ struct HapticApp::Impl {
   //    Not engaged: ghost sits on the real arm.
   void update_target(const Reading& r, double dt) {
     L.hand_depth = L.cbf_removed = 0.0;
+    L.cbf_delta = {0, 0, 0};
+    L.n_active = 0;
     L.filter_on = L.at_floor = L.clamped = false;
     if (!L.engaged) {
       if (L.follower_live) L.q_target = L.in.q_follower;
@@ -302,13 +312,26 @@ struct HapticApp::Impl {
     // a. tracking (eq. 7): the commanded point chases the hand
     Vec3 u = mul(shared.cbf_gain.load(), sub(L.p_hand, L.p_cmd));
 
-    // b. CBF filter (eq. 16, 26, 29): in CBF mode, or in every mode with [f]
+    // b. CBF safety filter: in CBF mode, or in every mode with [f]. One barrier per surface:
+    //    the wall on the tip (eq. 16), each camera obstacle on the whole gripper (wrist -> tip).
+    //    u* = the closest command that obeys all of them (QP, eq. 22): see cbf_qp.
     L.filter_on = mode == FixtureMode::kCbf || shared.filter_always;
+    const Vec3 tip = add(L.p_cmd, to_tip);
+    Barrier b[1 + kMaxObstacles];
+    int m = 0;
+    b[m++] = plane_barrier(cfg.wall, tip);
+    L.obstacle_h = -1;
+    for (int i = 0; i < L.n_obstacles; ++i) {
+      b[m] = segment_cylinder_barrier(L.in.obstacles[i], L.p_cmd, tip, cfg.gripper_radius, cfg.obstacle_margin);
+      L.obstacle_h = L.obstacle_h < 0 ? b[m].h : std::min(L.obstacle_h, b[m].h);
+      ++m;
+    }
     if (L.filter_on) {
-      const double h = dot(sub(add(L.p_cmd, to_tip), cfg.wall.point), n);  // tip height above the wall
-      const CbfResult c = cbf_filter(n, h, u, shared.cbf_alpha.load());
-      u = c.u_safe;
-      L.cbf_removed = c.removed;  // -> CBF force (eq. 23), step 5
+      const QpResult q = cbf_qp(b, m, u, shared.cbf_alpha.load());
+      L.cbf_delta = q.delta;  // -> CBF force (eq. 23), step 5
+      L.cbf_removed = norm(q.delta);
+      L.n_active = q.active;
+      u = q.u_safe;
     }
     L.p_cmd = add(L.p_cmd, mul(clamp(dt, 0.0, 0.002), u));
 
@@ -357,13 +380,14 @@ struct HapticApp::Impl {
       F = add(F, mul(L.f_wall, n));
     }
 
-    // CBF force (eq. 23, CBF mode): D x (speed the filter removed), along the wall normal.
+    // CBF force (eq. 23, CBF mode): D x (u* - u), in the direction the filter pushed (wall or obstacle).
     // Felt as damping when you come in too fast, and as the wall once you push past it.
     // Arm speed / scale = the same speed at the stylus. + wall damping, never pulls.
-    if (mode == FixtureMode::kCbf && L.cbf_removed > 0.0) {
+    if (mode == FixtureMode::kCbf && L.cbf_removed > 1e-9) {
       const double D = cbf_damping_capped(cfg.cbf_damping, shared.cbf_gain.load());
-      L.f_cbf = wall_force_mag(D, cfg.wall.damping, L.cbf_removed / L.map.scale, dot(v, n));
-      F = add(F, mul(L.f_cbf, n));
+      const Vec3 dir = arm_dir_to_touch(L.map, mul(1.0 / L.cbf_removed, L.cbf_delta));  // where the filter pushed
+      L.f_cbf = wall_force_mag(D, cfg.wall.damping, L.cbf_removed / L.map.scale, dot(v, dir));
+      F = add(F, mul(L.f_cbf, dir));
     }
 
     // tracking force (eq. 8, all modes, [h]): rubber band from the hand to the robot, so you feel
@@ -410,6 +434,15 @@ struct HapticApp::Impl {
     s.hand_in_wall = L.hand_depth > 0.0;
     s.at_floor = L.at_floor;
     s.cbf_removed = L.cbf_removed;
+    s.obstacles = L.in.obstacles;
+    s.temps = L.in.temps;
+    s.temps_age = L.in.temps_stamp == Clock::time_point{} ? -1.0
+        : std::chrono::duration<double>(Clock::now() - L.in.temps_stamp).count();
+    s.n_obstacles = L.n_obstacles;
+    s.n_active = L.n_active;
+    s.obstacle_h = L.obstacle_h;
+    s.obstacles_age = L.in.obstacles_stamp == Clock::time_point{} ? -1.0
+        : std::chrono::duration<double>(Clock::now() - L.in.obstacles_stamp).count();
     s.cbf_gain = shared.cbf_gain.load();
     s.cbf_alpha = shared.cbf_alpha.load();
     s.f_wall = L.f_wall;
@@ -466,6 +499,21 @@ struct HapticApp::Impl {
     wall_mesh->setTransparencyLevel(0.35f);
     world->addChild(wall_mesh);
 
+    // camera obstacles: the object (orange) and the barrier around it (object + margin, faint)
+    for (int i = 0; i < kMaxObstacles; ++i) {
+      obstacle_shapes[i] = new cShapeCylinder(0.05, 0.05, 0.1);
+      margin_shapes[i] = new cShapeCylinder(0.07, 0.07, 0.12);
+      for (cShapeCylinder* c : {obstacle_shapes[i], margin_shapes[i]}) {
+        c->setUseTransparency(true);
+        c->setShowEnabled(false);
+        world->addChild(c);
+      }
+      obstacle_shapes[i]->m_material->setColorf(1.0f, 0.55f, 0.1f);
+      obstacle_shapes[i]->setTransparencyLevel(0.6f);
+      margin_shapes[i]->m_material->setColorf(1.0f, 0.75f, 0.4f);
+      margin_shapes[i]->setTransparencyLevel(0.15f);
+    }
+
     // real arm: solid, URDF colors. ghost (target): see-through blue. Fallback: stick figures.
     static const float kBlue[3] = {0.35f, 0.75f, 1.0f};
     const int n_follower = follower_mesh.create(world, model, cfg.description_dir, nullptr, 1.0f);
@@ -503,11 +551,15 @@ struct HapticApp::Impl {
       l->m_fontColor.set(0.92f, 0.92f, 0.92f);
       camera->m_frontLayer->addChild(l);
     }
+    for (cLabel*& l : temp_labels) {
+      l = new cLabel(font);
+      camera->m_frontLayer->addChild(l);
+    }
     big_font = NEW_CFONT_CALIBRI_40();
     toast = new cLabel(big_font);
     toast->setShowEnabled(false);
     camera->m_frontLayer->addChild(toast);
-    help->setText("button 1 = engage  |  released: [c] mode OFF/IMPEDANCE/CBF  [f] filter always  [h] rubber band  [p] park arm  |  "
+    help->setText("button 1 = engage  |  released: [c] mode OFF/IMPEDANCE/CBF  [f] filter always  [h] rubber band  [o] obstacles  [p] park arm  |  "
                   "anytime: Up/Down K  Left/Right alpha  [1]-[5] K/alpha 0.5/1/2/3/5  |  [q] quit");
   }
 
@@ -544,6 +596,22 @@ struct HapticApp::Impl {
     mode_color(s.mode, rgb);
     wall_mesh->m_material->setColorf(rgb[0], rgb[1], rgb[2]);
     wall_mesh->setTransparencyLevel(s.mode == FixtureMode::kOff ? 0.12f : 0.35f);
+    for (int i = 0; i < kMaxObstacles; ++i) {  // cylinders stand on the table (z = 0), +z up
+      const bool show = i < s.n_obstacles;
+      obstacle_shapes[i]->setShowEnabled(show);
+      margin_shapes[i]->setShowEnabled(show);
+      if (!show) continue;
+      const Cylinder& c = s.obstacles[i];
+      const double mg = cfg.obstacle_margin;
+      obstacle_shapes[i]->setLocalPos(c.x, c.y, 0.0);
+      obstacle_shapes[i]->setBaseRadius(c.r);
+      obstacle_shapes[i]->setTopRadius(c.r);
+      obstacle_shapes[i]->setHeight(c.z_top);
+      margin_shapes[i]->setLocalPos(c.x, c.y, 0.0);
+      margin_shapes[i]->setBaseRadius(c.r + mg);
+      margin_shapes[i]->setTopRadius(c.r + mg);
+      margin_shapes[i]->setHeight(c.z_top + mg);
+    }
 
     std::ostringstream st;
     st.setf(std::ios::fixed);
@@ -553,6 +621,7 @@ struct HapticApp::Impl {
     else if (s.engaged)
       st << "ENGAGED" << (cfg.enable_force ? "" : " (forces disabled)") << (s.hand_in_wall ? "  HAND PAST WALL" : "")
          << (s.cbf_removed > 0.001 ? "  CBF ACTIVE" : "") << (s.at_floor ? "  AT FLOOR" : "")
+         << (s.obstacle_h >= 0 && s.obstacle_h < 0.005 ? "  AT OBSTACLE" : "")
          << (s.clamped ? "  AT REACH/JOINT LIMIT" : "");
     else
       st << (cfg.enable_force ? "free: press button 1 to engage" : "read-only (forces disabled): press button 1 to move the ghost");
@@ -565,6 +634,16 @@ struct HapticApp::Impl {
     nf.precision(2);
     nf << "force " << norm(s.force) << " N  (wall " << s.f_wall << "  CBF " << s.f_cbf << "  rubber band " << s.f_track
        << (s.tracking_on ? "" : " off") << ")   follower " << (s.follower_live ? "live" : "not heard");
+    if (!shared.obstacles_on)
+      nf << "   obstacles OFF [o]";
+    else if (s.obstacles_age < 0)
+      nf << "   obstacles: no camera";
+    else {
+      nf << "   obstacles " << s.n_obstacles;
+      if (s.obstacle_h >= 0) nf << " (nearest " << s.obstacle_h * 100 << " cm)";
+      if (s.obstacles_age > 1.0) nf << "  camera " << s.obstacles_age << " s old";
+      if (s.n_obstacles > 0 && !s.filter_on) nf << "  [CBF mode or f to use them]";
+    }
     info->setText(nf.str());
 
     // Banner: the mode and its parameters, always, in the wall's color (+ a warning if forces are off).
@@ -575,10 +654,28 @@ struct HapticApp::Impl {
 
     const int h = viewport ? viewport->getDisplayHeight() : 600;
     const int wd = viewport ? viewport->getDisplayWidth() : 1100;
-    status->setLocalPos(15, h - 30);
-    info->setLocalPos(15, h - 55);
+    banner->setLocalPos(15, h - 30);  // top row: the mode (left), motor temperatures (right)
+    status->setLocalPos(15, h - 55);
+    info->setLocalPos(15, h - 80);
     help->setLocalPos(15, 12);
-    banner->setLocalPos(15, h - 85);
+    // servo temperatures, top right: grey, orange from 45 C, red from the warning (48 C)
+    static const char* kShort[6] = {"pan", "lift", "elbow", "wrist", "roll", "grip"};
+    const bool temps_live = s.temps_age >= 0 && s.temps_age < 3.0;
+    int x = wd - 15;
+    for (int i = 5; i >= 0; --i) {
+      std::ostringstream t;
+      t.setf(std::ios::fixed);
+      t.precision(0);
+      t << kShort[i] << " " << s.temps[i] << "C" << (s.temps[i] >= kTempStopC ? "!" : "");
+      cLabel* l = temp_labels[i];
+      l->setText(t.str());
+      if (s.temps[i] >= kTempWarnC) l->m_fontColor.set(1.0f, 0.25f, 0.25f);
+      else if (s.temps[i] >= kTempWarnC - 3) l->m_fontColor.set(1.0f, 0.65f, 0.2f);
+      else l->m_fontColor.set(0.7f, 0.7f, 0.7f);
+      x -= static_cast<int>(l->getWidth()) + 14;
+      l->setLocalPos(x, h - 30);
+      l->setShowEnabled(temps_live);
+    }
     toast->setShowEnabled(Clock::now() < toast_until);  // centered, a bit above the middle
     toast->setLocalPos(static_cast<int>((wd - toast->getWidth()) / 2), static_cast<int>(h * 0.62));
   }
@@ -656,7 +753,7 @@ struct HapticApp::Impl {
     }
 
     // Only while released (switching mid-contact could step the force).
-    if (key != GLFW_KEY_C && key != GLFW_KEY_F && key != GLFW_KEY_H && key != GLFW_KEY_P) return;
+    if (key != GLFW_KEY_C && key != GLFW_KEY_F && key != GLFW_KEY_H && key != GLFW_KEY_P && key != GLFW_KEY_O) return;
     if (self->engaged_now) {
       self->announce("release button 1 first");
       return;
@@ -667,6 +764,9 @@ struct HapticApp::Impl {
     } else if (key == GLFW_KEY_P) {  // teleop walks the arm to its rest pose; button 1 cancels
       ++sh.park_requests;
       self->announce("parking the arm (press button 1 to cancel)");
+    } else if (key == GLFW_KEY_O) {
+      sh.obstacles_on = !sh.obstacles_on;
+      self->announce(std::string("camera obstacles: ") + (sh.obstacles_on ? "ON" : "OFF"));
     } else if (key == GLFW_KEY_F) {
       sh.filter_always = !sh.filter_always;
       self->announce(std::string("CBF filter in every mode: ") + (sh.filter_always ? "ON" : "OFF"));
@@ -760,6 +860,7 @@ void HapticApp::run(const std::function<bool()>& keep_running) {
   m.shared.mode = static_cast<int>(m.cfg.mode);
   m.shared.filter_always = m.cfg.filter_always;
   m.shared.tracking_on = m.cfg.tracking_enabled;
+  m.shared.obstacles_on = m.cfg.obstacles_enabled;
   m.shared.cbf_gain = m.cfg.cbf_gain;
   m.shared.cbf_alpha = m.cfg.cbf_alpha;
   if (!m.open_window()) {

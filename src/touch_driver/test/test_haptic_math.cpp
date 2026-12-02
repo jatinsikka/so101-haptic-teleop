@@ -1,5 +1,6 @@
 // Tests for haptic_math.hpp. No device, no ROS. Exit code 0 = all passed.
 // Each test is also a small, checkable statement of a concept from the README.
+#include <chrono>
 #include <cstdio>
 #include <random>
 
@@ -140,12 +141,121 @@ static void test_cbf() {
               before.hand_z_at_activation * 1000, at.hand_z_at_activation * 1000, after.hand_z_at_activation * 1000);
 }
 
+// Cylinder barrier: distance to the (grown) cylinder, gradient = the way out.
+static void test_cylinder_barrier() {
+  const Cylinder c{0.2, 0.0, 0.04, 0.10};
+  Barrier b = cylinder_barrier(c, {0.30, 0.0, 0.05}, 0.02);  // beside: 10 - 4 - 2 = 4 cm
+  CHECK(near(b.h, 0.04) && near3(b.grad, {1, 0, 0}), "beside: h %g", b.h);
+  b = cylinder_barrier(c, {0.2, 0.01, 0.15}, 0.02);          // above: 15 - 10 - 2 = 3 cm
+  CHECK(near(b.h, 0.03) && near3(b.grad, {0, 0, 1}), "above: h %g", b.h);
+  b = cylinder_barrier(c, {0.29, 0.0, 0.16}, 0.02);          // past the rim: 3 cm out, 4 cm up -> 5 cm
+  CHECK(near(b.h, 0.05) && near(norm(b.grad), 1.0) && near3(b.grad, {0.6, 0, 0.8}), "rim: h %g", b.h);
+  b = cylinder_barrier(c, {0.21, 0.0, 0.05}, 0.0);           // inside: nearest the side
+  CHECK(b.h < 0 && near3(b.grad, {1, 0, 0}), "inside: h %g", b.h);
+}
+
+// The QP with one barrier IS the closed form; with several it is the closest command that obeys all.
+static void test_cbf_qp() {
+  std::mt19937 rng(3);
+  std::uniform_real_distribution<double> U(-1.0, 1.0);
+  const Wall w{{0, 0, 0.015}, {0, 0, 1}};
+  for (int i = 0; i < 200; ++i) {  // 1. one plane: same as cbf_filter
+    const Vec3 u{U(rng), U(rng), U(rng)};
+    const Vec3 p{0.2, 0.0, 0.015 + 0.05 * (U(rng) + 1)};
+    const Barrier b = plane_barrier(w, p);
+    const QpResult q = cbf_qp(&b, 1, u, 3.0);
+    CHECK(near3(q.u_safe, cbf_filter(w.normal, b.h, u, 3.0).u_safe, 1e-9), "one rule = closed form");
+  }
+  const Cylinder c{0.2, 0.0, 0.04, 0.10};
+  for (int i = 0; i < 200; ++i) {  // 2. wall + cylinder near the cylinder's foot: obeys both, and is the closest
+    const Vec3 p{0.27 + 0.02 * U(rng), 0.02 * U(rng), 0.02 + 0.01 * (U(rng) + 1)};
+    const Barrier b[2] = {plane_barrier(w, p), cylinder_barrier(c, p, 0.02)};
+    const Vec3 u{-0.5 + 0.3 * U(rng), 0.3 * U(rng), -0.3 + 0.2 * U(rng)};  // into both
+    const QpResult q = cbf_qp(b, 2, u, 3.0);
+    if (!q.solved) continue;
+    for (const Barrier& bb : b) CHECK(dot(bb.grad, q.u_safe) >= -3.0 * bb.h - 1e-9, "obeys every rule");
+    const double cost = norm(sub(q.u_safe, u));
+    for (int k = 0; k < 300; ++k) {  // no random safe command nearby is closer to u
+      const Vec3 v = add(q.u_safe, mul(0.05, {U(rng), U(rng), U(rng)}));
+      bool safe = true;
+      for (const Barrier& bb : b) safe = safe && dot(bb.grad, v) >= -3.0 * bb.h;
+      CHECK(!safe || norm(sub(v, u)) >= cost - 1e-9, "closest safe command");
+    }
+  }
+}
+
+// Closed loop: the tip chases a hand that goes straight through an obstacle (and is pushed toward the
+// wall). The tip never enters either, and slides around the obstacle to the hand on the other side.
+static void test_cbf_obstacle_sim() {
+  const Wall w{{0, 0, 0.015}, {0, 0, 1}};
+  const Cylinder c{0.2, 0.01, 0.04, 0.10};
+  const double K = 10.0, alpha = 10.0 / 3.0, dt = 0.001, margin = 0.02;
+  Vec3 x{0.05, 0.0, 0.04};
+  double h_min = 1.0;
+  for (int i = 0; i < 4000; ++i) {
+    const Vec3 hand = i < 1000 ? Vec3{0.05 + 0.35 * i / 1000.0, 0.0, 0.0} : Vec3{0.40, 0.0, 0.0};  // also below the wall
+    const Barrier b[2] = {plane_barrier(w, x), cylinder_barrier(c, x, margin)};
+    h_min = std::min({h_min, b[0].h, b[1].h});
+    x = add(x, mul(dt, cbf_qp(b, 2, mul(K, sub(hand, x)), alpha).u_safe));
+  }
+  CHECK(h_min > -1e-6, "never inside: min h %g mm", h_min * 1000);
+  CHECK(x[0] > 0.39 && std::fabs(x[1]) < 0.01, "got around it: %g %g %g", x[0], x[1], x[2]);
+  std::printf("CBF obstacle sim: closest approach %+.1f mm (margin %.0f mm), end at (%.3f, %.3f, %.3f)\n",
+              h_min * 1000, margin * 1000, x[0], x[1], x[2]);
+}
+
+// The jaw case: gripper pointing down (wrist 10 cm above the tip), driven sideways past a tall tub at
+// mid-height. Before, only the tip and wrist were kept out and the gripper's side hit the tub. Now no point of
+// the gripper's line gets closer than its half-width + margin.
+static void test_gripper_side_sim() {
+  const Cylinder c{0.20, 0.0, 0.05, 0.18};
+  const double radius = 0.03, margin = 0.02, K = 10.0, alpha = 10.0 / 3.0, dt = 0.001;
+  const Vec3 down{0, 0, -0.10};  // wrist -> tip
+  Vec3 W{0.20, -0.20, 0.15};      // tip at 5 cm, beside the tub
+  double gap_min = 1.0;
+  for (int i = 0; i < 4000; ++i) {
+    const Vec3 hand = i < 1500 ? Vec3{0.20 + 0.02 * i / 1500.0, -0.20 + 0.40 * i / 1500.0, 0.15} : Vec3{0.22, 0.20, 0.15};
+    const Barrier b = segment_cylinder_barrier(c, W, add(W, down), radius, margin);
+    W = add(W, mul(dt, cbf_qp(&b, 1, mul(K, sub(hand, W)), alpha).u_safe));
+    for (int k = 0; k <= 100; ++k) {  // true gap: every point of the gripper's surface to the tub
+      const Vec3 P = add(W, mul(k / 100.0, down));
+      gap_min = std::min(gap_min, std::hypot(P[0] - c.x, P[1] - c.y) - c.r - radius);
+    }
+  }
+  CHECK(gap_min > margin - 0.001, "gripper side gap %g mm", gap_min * 1000);
+  CHECK(W[1] > 0.19, "got past the tub: y %g", W[1]);
+  std::printf("gripper side sim: closest gripper surface %.1f mm from the tub (margin %.0f)\n", gap_min * 1000,
+              margin * 1000);
+}
+
+// Worst case at 1 kHz: the wall + 8 obstacles on tip and wrist = 17 barriers, all pushing back.
+static void test_cbf_qp_time() {
+  Barrier b[17];
+  b[0] = {{0, 0, 1}, 0.001};
+  for (int i = 1; i < 17; ++i) {
+    const double a = 0.37 * i;
+    b[i] = {{std::cos(a) * 0.6, std::sin(a) * 0.6, 0.8}, 0.002 * i};
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const int n = 2000;
+  double sink = 0;
+  for (int k = 0; k < n; ++k) sink += cbf_qp(b, 17, {0.3, -0.2, -1.0 - 1e-4 * k}, 3.0).u_safe[2];
+  const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
+  CHECK(us < 200.0, "cbf_qp with 17 barriers took %.0f us (budget 1000 per tick)", us);
+  std::printf("cbf_qp worst case (17 barriers): %.0f us per call%s\n", us, sink == 42 ? "!" : "");
+}
+
 int main() {
   test_workspace_map();
   test_twist();
   test_wall();
   test_safe_force();
   test_cbf();
+  test_cylinder_barrier();
+  test_cbf_qp();
+  test_cbf_obstacle_sim();
+  test_gripper_side_sim();
+  test_cbf_qp_time();
   std::printf(failures ? "%d FAILURE(S)\n" : "all haptic_math tests passed\n", failures);
   return failures ? 1 : 0;
 }

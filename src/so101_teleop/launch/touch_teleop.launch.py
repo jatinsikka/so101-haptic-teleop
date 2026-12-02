@@ -10,7 +10,7 @@ port:=COM3 by default (the 12 V follower; check with `ros2 run so101_teleop find
 Torque limit 50% in both profiles.
   normal: 2 rad/s per joint, servo P 24 / D 32, accel 100 (smooth)
   fast:   4 rad/s per joint, servo P 28 / D 24, accel 254 (reactive, overshoots a little)
-Override per run: p_gain:=32 d_gain:=40 accel:=60 torque_limit:=600 (see PROFILES).
+Override per run: p_gain:=32 d_gain:=40 accel:=60 torque_limit:=600 (see so101_teleop/profiles.py).
 """
 
 from pathlib import Path
@@ -22,25 +22,13 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
-# p_gain: stiffness. Higher = less lag, more buzz.
-# d_gain: damping. Higher = less overshoot and buzz.
-# accel:  ramp on speed changes (x 100 steps/s^2). Lower = smoother starts/stops, a bit more lag.
-# max_joint_speed: the arm's speed limit (set in touch_node). teleop_speed: teleop's backstop, kept above it.
-PROFILES = {
-    "normal": {"p_gain": 24, "d_gain": 32, "accel": 100, "speed": 2000, "torque_limit": 500,
-               "teleop_speed": 3.0, "max_joint_speed": "2.0"},
-    "fast":   {"p_gain": 28, "d_gain": 24, "accel": 254, "speed": 3000, "torque_limit": 500,
-               "teleop_speed": 5.0, "max_joint_speed": "4.0"},
-}
+from so101_teleop.profiles import pick
 
 
 def nodes(context):
     get = lambda name: LaunchConfiguration(name).perform(context)
     move = get("move") == "true"
-    p = dict(PROFILES["fast" if get("fast") == "true" else "normal"])
-    for k, hi in (("p_gain", 254), ("d_gain", 254), ("accel", 254), ("torque_limit", 1000)):  # live overrides
-        if get(k):
-            p[k] = min(max(int(get(k)), 0), hi)
+    p = pick(get)
     print(f"[touch_teleop] servo P {p['p_gain']} D {p['d_gain']} accel {p['accel']} speed {p['speed']} "
           f"torque {p['torque_limit'] / 10:.0f}% | arm {p['max_joint_speed']} rad/s (teleop cap {p['teleop_speed']})")
     touch = Path(get_package_share_directory("touch_driver")) / "launch" / "touch.launch.py"

@@ -25,7 +25,8 @@ touch_driver:
       filter_always: false   # [f] true = CBF filter on the arm in every mode (the paper's user study)
       point: [0.0, 0.0, 0.015] # 1.5 cm above the table (z = 0)
       normal: [0.0, 0.0, 1.0]  # points to the FREE side
-      floor_below: 0.015     # m: hard floor (backstop) this far below the wall = the table. Not in the paper
+      floor_below: 0.012     # m: hard floor (backstop) this far below the wall: 3 mm above the table, so a stalled
+                             # elbow never presses the gripper into it (it overheated at 70 C doing that). Not in the paper
       stiffness: 400.0       # N/m, impedance wall. = hard cap (the Touch max; stiffer goes unstable)
       damping: 2.5           # N/(m/s). Hard cap 4.0. Kills the bounce = feels harder. Buzzes? lower it
       # CBF: arm chases the hand at u = K x gap (eq. 7); filter: approach <= alpha x height (eq. 14);
@@ -37,6 +38,12 @@ touch_driver:
     tracking:                # eq. 8 "rubber band": hand -> robot (real arm if heard, else the command). [h]
       enabled: true
       stiffness: 15.0        # N/m at the stylus (the paper's Kp)
+
+    obstacles:               # from the overhead camera (so101_perception): one CBF barrier per cylinder.
+      enabled: true          # [o]. Act wherever the CBF filter runs (CBF mode, or [f])
+      margin: 0.02           # m: extra gap between the gripper and each obstacle
+      gripper_radius: 0.03   # m: half the gripper's width (jaws included). The whole wrist -> tip line is kept
+                             # radius + margin away. The forearm is NOT protected (needs the joint-space QP)
 
     reach:                   # feel the arm's reach and joint limits
       enabled: true

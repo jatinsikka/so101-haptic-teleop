@@ -12,6 +12,8 @@
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <exec_depend>so101_perception</exec_depend>  <!-- URDF kinematics for the joint CBF -->
+  <exec_depend>so101_description</exec_depend>
   <!-- not rosdep on Windows: pip feetech-servo-sdk pyserial; numpy + OpenCV come from the ROS conda env -->
 
   <export>

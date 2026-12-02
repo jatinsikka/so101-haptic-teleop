@@ -39,7 +39,7 @@ Check (Test-Path "$chai\bin\win-x64\hdPhantom64.dll") "CHAI3D Touch plugin (bin\
 # 6. Python packages, in the ROS environment
 if (Test-Path "C:\pixi_ws\ros2-windows\local_setup.ps1") {
     . "$repo\ros2_env.ps1" *> $null
-    foreach ($m in "scservo_sdk", "serial", "numpy", "cv2", "rclpy") {
+    foreach ($m in "scservo_sdk", "serial", "numpy", "cv2", "rclpy", "pyrealsense2") {
         python -c "import $m" 2>$null
         Check ($LASTEXITCODE -eq 0) "python: import $m" "SETUP.md step 4: python -m pip install -r requirements.txt"
     }

@@ -44,6 +44,7 @@ LIMITS = np.array([
 ])
 
 MAX_TEMP_C = 55   # stop before the servos' ~70 C shutdown
+WARN_TEMP_C = 48  # warn first: a stalled joint heats up in seconds
 
 # STS3215 register addresses
 TORQUE_ENABLE, ACCELERATION, GOAL_POSITION, GOAL_SPEED = 40, 41, 42, 46

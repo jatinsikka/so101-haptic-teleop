@@ -8,7 +8,8 @@
 | Fixture | OFF / IMPEDANCE / CBF (`c`), filter always (`f`), rubber band (`h`), K and α live (arrows, `1`–`5`). 400 N/m, 2.5 N, 200 N/s |
 | Metrics | `wall_metrics` logs every approach; first run analysed (below) |
 | Follower | All 6 servos answer, 28–30 °C at rest. Servo 1 (pan) overheated once (72 °C) in an early run |
-| Hapkit, camera | Not started (teammate's Hapkit code is separate) |
+| Perception | `so101_perception`: D455 → `/perception/obstacles`. Built + unit-tested; not yet calibrated on the real setup |
+| Hapkit | Not started (teammate's Hapkit code is separate) |
 
 **Next:** test Phase 1 on the arm, then ~10 approaches per setting (OFF, IMPEDANCE, CBF at K/α 1/3/5) for the slide.
 
@@ -44,7 +45,10 @@
 | 12-01 | 1 ms Windows timers, driver + teleop at 100 Hz, teleop cap above the Touch limit, servo P 24 / D 32 / accel 100 | arm was jerky + slow: 50 Hz loops fired every 15/31 ms (std 7 ms -> 0.6 ms); teleop capped at 1 rad/s under the Touch's 2 |
 | 11-16 | IMPEDANCE leaves the arm free; old proxy and follower-feedback spring removed | shows the paper's point (impedance needs a violation); the rubber band replaces the feedback spring |
 | 11-16 | harder wall: 2.5 N, 200 N/s slew, wall damping 2.5 (caps 2.5 N, 4 N·s/m, 200 N/s) | 400 N/m is the Touch max; at 1.5 N / 50 N/s the spring saturated at 4 mm and took 30 ms to rise |
-| next | Phase 2: joint-space QP (eq. 22) with joint speed + position limits | the paper's IK-QP, minus the wheel constraint |
+| 12-01 | perception: overhead RealSense D455, depth blobs (no tags on objects), arm masked by URDF FK, obstacles frozen near the arm | D455 was on hand; depth needs no markers; overhead sees obstacles before the arm gets close |
+| 12-01 | camera obstacles as CBF barriers: cylinder distance, wall + obstacles in one small QP (task space), force D·(u* − u) | the closed form only handles one rule; brute-force active sets are exact and take 40 µs for 17 rules |
+| 12-01 | leader arm path: joint-space CBF QP (eq. 22) in teleop, 5 joint speeds, wall + obstacles on gripper and forearm + joint limits + speed limits; own active-set solver | the leader gives joint angles; every point has its own Jacobian so the forearm is covered; installing a QP package was blocked, and an exact projection solver is ~40 lines (tested vs brute force) |
+| next | joint-space QP for the Touch path too (cbf.py exists; touch_node is C++ at 1 kHz) | protects the forearm with the Touch |
 
 ## Gotchas
 - **Every terminal:** `. .\ros2_env.ps1` (loads MSVC + ROS). Without it: `ModuleNotFoundError: so101_teleop`.
