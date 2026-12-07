@@ -69,15 +69,26 @@ x_cmd += u·dt               then: floor backstop -> analytic IK -> joint speed 
 | 1 (key `2`) | **at** the wall, like the impedance wall | at the wall |
 | 0.5 (key `1`) | only once your hand is **past** the wall (the paper: avoid) | 2.5 mm past |
 
-**Camera obstacles** (`so101_perception`): each obstacle is a vertical cylinder; its barrier is the distance from
-the **whole gripper** (its wrist → tip line, `obstacles.gripper_radius` 3 cm thick) to the cylinder, minus
-`obstacles.margin` (2 cm). Every point of the gripper moves with the same command, so the closest one decides.
-The forearm is not protected yet (that needs the joint-space QP). Beside it: distance to the side;
-above it: height over the top, so you can reach over it. With the wall plus obstacles there are several rules
-at once, so the filter becomes a small QP: `u* = argmin |u* − u|²` subject to every `∇hᵢ·u* ≥ −α·hᵢ`
-(`cbf_qp`; with one rule it is exactly the closed form above, and the test checks that). The force is
-`D·(u* − u)` in whatever direction the filter pushed, so you feel the obstacle like the wall.
-Obstacles act wherever the filter runs: CBF mode, or any mode with `f`. Worst case (8 obstacles) 40 µs per tick.
+**Camera obstacles** (`so101_perception`): each obstacle is a vertical cylinder. Beside it the barrier is the
+distance to the side; above it, the height over the top, so you can reach over it. Each obstacle gets one rule per
+link, all 3 cm thick plus `obstacles.margin` (2 cm): the **gripper** (wrist → tip), the **forearm**
+(elbow → wrist) and the **upper arm** (shoulder → elbow). The closest of 9 points on each link decides.
+
+**Whole arm** (`arm_barriers.hpp`, `obstacles.whole_arm: true`). The filter's variable is still the wrist's
+velocity `u` (3 numbers). The gripper moves with `u`. The elbow and shoulder don't: when the wrist moves, the IK
+bends pan, lift and elbow, so a link point moves by `v = J_p J_W⁻¹ u` (J = how the point moves per joint). Its rule
+`∇h·v ≥ −α·h` becomes `(J_W⁻ᵀ J_pᵀ ∇h)·u ≥ −α·h`, still linear in `u`, so it drops into the same QP. The wall also
+acts on the whole gripper body (pointing down: the tip; tilted: the jaws' underside) and on the elbow.
+`whole_arm: false` is the paper's setup: tip vs wall, gripper vs obstacles.
+
+If a link is already inside an obstacle's margin (a box set down against the arm, camera noise), its rule becomes
+"don't go deeper": the arm never moves on its own, and the rules can't contradict each other.
+
+With several rules at once the filter is a small QP: `u* = argmin |u* − u|²` subject to every `∇hᵢ·u* ≥ −α·hᵢ`
+(`cbf_qp`; with one rule it is exactly the closed form above, and the test checks that). Rules that can't be
+active (`α·h ≥ |row|·|u|`) are skipped first. The force is `D·(u* − u)` in whatever direction the filter pushed,
+so you feel the obstacle like the wall. Obstacles act wherever the filter runs: CBF mode, or any mode with `f`.
+Worst case (8 obstacles × 3 links + 2 wall rules, all close) 150 µs per tick; usually far less.
 
 **4. Forces** (felt at the stylus)
 - **Impedance wall** (IMPEDANCE): 400 N/m spring + damping on how far your hand is past the wall.
@@ -135,7 +146,7 @@ The Touch can't render stiffer than 400 N/m, so "harder" comes from the 2.5 N ca
 | `/leader/engaged` | Bool | deadman: teleop moves the follower only while true |
 | `/follower/joint_states` | JointState | input: real arm |
 | `/perception/obstacles` | Float64MultiArray | input: [id, x, y, r, z_top] per obstacle (m, arm frame) |
-| `/follower/temperatures` | Float64MultiArray | input: 6 servo temperatures [C], shown top right (orange ≥ 45, red ≥ 48, stop at 55) |
+| `/follower/temperatures` | Float64MultiArray | input: 6 servo temperatures [C], shown in a column on the right of the window, with a summary line (green OK, orange ≥ 45, red ≥ 48, STOP at 55) |
 | `/touch/force` | Float64MultiArray | [fx, fy, fz] N sent to the Touch |
 | `/touch/metrics` | Float64MultiArray | [t, mode, engaged, cmd tip h, real tip h, \|F\|, K, α, filter on] per follower state; h = height above the wall (m) |
 | `/touch/clear_fault` | std_srvs/Trigger | clear a latched fault (button released) |

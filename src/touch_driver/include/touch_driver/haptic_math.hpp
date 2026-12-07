@@ -132,7 +132,7 @@ inline CbfResult cbf_filter(const Vec3& n, double h, const Vec3& u, double alpha
 // every set of 1-3 "active" rules, project u onto them, and keep the closest result that obeys every rule
 // with non-negative multipliers (KKT). A few hundred tiny solves at most: fine at 1 kHz.
 struct Barrier {
-  Vec3 grad{};    // dh/dx, unit length
+  Vec3 grad{};    // the rule's row: grad . u >= -alpha h. Unit dh/dx for a point moving with u (any length works)
   double h = 0;   // > 0 safe, distance to the surface [m]
 };
 
@@ -191,6 +191,14 @@ inline QpResult cbf_qp(const Barrier* b, int m, const Vec3& u, double alpha) {
   best.u_safe = u;
   if (ok(u)) return best;  // already safe: untouched
 
+  // Skip rules that can't be active. If every h >= 0, u* = 0 is allowed, so |u*| <= |u| (projection onto a set
+  // holding 0). A rule with alpha h >= |grad| |u| then holds for every such command: it can't hold u* back.
+  bool all_safe = true;
+  for (int i = 0; i < m; ++i) all_safe = all_safe && b[i].h >= 0;
+  int cand[64], n = 0;
+  for (int i = 0; i < m && n < 64; ++i)
+    if (!all_safe || alpha * b[i].h < norm(b[i].grad) * norm(u)) cand[n++] = i;
+
   double best_cost = 1e300;
   bool found = false;
   int idx[3];
@@ -227,11 +235,16 @@ inline QpResult cbf_qp(const Barrier* b, int m, const Vec3& u, double alpha) {
       found = true;
     }
   };
-  for (idx[0] = 0; idx[0] < m; ++idx[0]) {
+  for (int i = 0; i < n; ++i) {
+    idx[0] = cand[i];
     try_set(1);
-    for (idx[1] = idx[0] + 1; idx[1] < m; ++idx[1]) {
+    for (int j = i + 1; j < n; ++j) {
+      idx[1] = cand[j];
       try_set(2);
-      for (idx[2] = idx[1] + 1; idx[2] < m; ++idx[2]) try_set(3);
+      for (int k = j + 1; k < n; ++k) {
+        idx[2] = cand[k];
+        try_set(3);
+      }
     }
   }
   if (!found) {  // conflicting rules: stop
@@ -240,6 +253,17 @@ inline QpResult cbf_qp(const Barrier* b, int m, const Vec3& u, double alpha) {
   }
   best.delta = sub(best.u_safe, u);
   return best;
+}
+
+// One joint, one tick: move q toward goal at most v_max fast, change speed at most a_max per second, and start
+// braking early enough to stop ON the goal (a joint at speed v needs v^2 / 2a to stop, so v <= sqrt(2 a d)).
+// The servo brakes at its own acceleration limit: a command that stops faster than that makes it overshoot and
+// swing back. With a_max below the servo's limit it can follow the command exactly.
+inline void accel_limited_step(double& q, double& v, double goal, double v_max, double a_max, double dt) {
+  const double d = goal - q;
+  const double v_want = std::copysign(std::min({v_max, std::sqrt(2 * a_max * std::fabs(d)), std::fabs(d) / dt}), d);
+  v += clamp(v_want - v, -a_max * dt, a_max * dt);
+  q += v * dt;
 }
 
 // Past the wall the CBF removes all of u = K x gap, so its force acts like a spring of stiffness D x K.

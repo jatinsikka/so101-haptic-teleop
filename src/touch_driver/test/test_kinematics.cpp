@@ -8,6 +8,8 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include <tuple>
+#include <utility>
 
 #include <kdl/chain.hpp>
 #include <kdl/jntarray.hpp>
@@ -15,6 +17,7 @@
 #include <kdl/tree.hpp>
 #include <kdl_parser/kdl_parser.hpp>
 
+#include "touch_driver/arm_barriers.hpp"
 #include "touch_driver/kinematics.hpp"
 
 using namespace touch;
@@ -170,6 +173,69 @@ int main() {
   CHECK(far.clamped && finite(far.reached), "far target");
   CHECK(far.reached[0] > 0.1 && far.reached[1] > 0.0, "far target reached (%.3f %.3f %.3f)", far.reached[0],
         far.reached[1], far.reached[2]);
+
+  // 5. whole-arm barriers: the elbow/shoulder velocity matrices match what the IK actually does
+  {
+    double worst_rel = 0;
+    int n_ok = 0;
+    for (int t = 0; t < 2000 && n_ok < 300; ++t) {
+      const Arm5 q = rand_q(0.8);
+      const ArmPose p = forward(arm, q);
+      const IkResult back = inverse(arm, p.W, p.phi, q[4], q);
+      if (back.clamped || norm(sub(back.reached, p.W)) > 1e-6) continue;  // a pose the IK doesn't produce
+      const double a0 = arm.c0 * q[0];
+      if ((p.W[0] - arm.pan_x) * std::cos(a0) + (p.W[1] - arm.pan_y) * std::sin(a0) < 0.05) continue;  // near pan axis
+      if (wrap_angle(b2 + arm.c[2] * q[2] - b1) * elbow_sign < 0.45) continue;  // a 0.1 mm step could hit the 20 deg limit
+      ++n_ok;
+      const ArmMotion am = arm_motion(arm, back.q);
+      const Vec3 du{1e-4 * std::cos(t), 1e-4 * std::sin(t), 1e-4 * std::cos(2.0 * t)};
+      const ArmPose p2 = forward(arm, inverse(arm, add(p.W, du), p.phi, q[4], back.q).q);
+      for (const auto& [moved, M] : {std::pair{sub(p2.E, p.E), am.ME}, std::pair{sub(p2.S, p.S), am.MS}}) {
+        const Vec3 pred{dot(M[0], du), dot(M[1], du), dot(M[2], du)};
+        worst_rel = std::max(worst_rel, norm(sub(moved, pred)) / norm(du));
+      }
+    }
+    CHECK(n_ok > 100 && worst_rel < 0.05, "link velocity matrix error %.3f (relative, %d poses)", worst_rel, n_ok);
+    std::printf("whole-arm Jacobians: worst error %.3f of the wrist step over %d poses\n", worst_rel, n_ok);
+  }
+
+  // 6. closed loop: the hand drives the wrist straight down onto a thin post under the FOREARM only
+  //    Start at the zero pose (forearm level, 13.5 cm long): a post 1 cm thick under its middle leaves the
+  //    gripper and upper arm clear by the margin, so only the forearm can reach it.
+  //    whole_arm = false (the paper's setup): the forearm goes in. true: every link stays clear by the margin.
+  {
+    const Wall wall{{0, 0, -0.5}, {0, 0, 1}};  // out of the way: this test is about the forearm
+    const Arm5 q0{0.0, 0.0, 0.0, 0.0, 0.0};
+    const ArmPose start = forward(arm, q0);
+    const Vec3 mid = mul(0.5, add(start.E, start.W));
+    const Cylinder tub{mid[0], mid[1], 0.01, std::min(start.E[2], start.W[2]) - 0.07};
+    auto run = [&](bool whole) {
+      ArmGeometry g;
+      g.whole_arm = whole;
+      Vec3 p_cmd = start.W;
+      Arm5 q = q0;
+      double worst = 1.0;
+      for (int i = 0; i < 3000; ++i) {
+        const Vec3 hand = add(start.W, Vec3{0, 0, -0.20 * std::min(1.0, i / 1500.0)});
+        const ArmMotion am = arm_motion(arm, q);
+        Barrier b[5];
+        const int m = arm_barriers(am, wall, &tub, 1, g, b, nullptr);
+        p_cmd = add(p_cmd, mul(0.001, cbf_qp(b, m, mul(10.0, sub(hand, p_cmd)), 10.0 / 3.0).u_safe));
+        q = inverse(arm, p_cmd, start.phi, 0.0, q).q;
+        const ArmPose p = forward(arm, q);
+        for (const auto& [A, B, r] : {std::tuple{p.S, p.E, g.upper_arm_radius}, std::tuple{p.E, p.W, g.forearm_radius},
+                                      std::tuple{p.W, p.T, g.gripper_radius}})
+          for (int k = 0; k <= 50; ++k)  // true clearance of the link's surface to the tub
+            worst = std::min(worst, cylinder_barrier(tub, add(A, mul(k / 50.0, sub(B, A))), 0.0).h - r);
+      }
+      return worst;
+    };
+    const double paper = run(false), whole = run(true);
+    CHECK(paper < 0.0, "test setup: without whole-arm barriers the forearm should hit the tub (%.1f mm)", paper * 1000);
+    CHECK(whole > 0.02 - 0.003, "whole-arm: closest link surface %.1f mm (margin 20)", whole * 1000);
+    std::printf("forearm sim: closest link surface to the tub %+.1f mm tip-only, %+.1f mm whole-arm (margin 20)\n",
+                paper * 1000, whole * 1000);
+  }
 
   // a few poses, to choose a sensible home (printed, not tested)
   for (const Arm5& q : {Arm5{0, 0, 0, 0, 0}, Arm5{0, -0.8, 0.8, 0, 0}, Arm5{0, 0.8, -0.8, 0, 0}, Arm5{0, -1.0, 1.4, 0.6, 0}}) {

@@ -19,7 +19,13 @@ class RealSense:
             prof = self.pipe.start(cfg)
         except RuntimeError as e:
             raise RuntimeError(f"RealSense won't start ({e}). Plugged into USB 3? Closed in RealSense Viewer?")
-        self.scale = prof.get_device().first_depth_sensor().get_depth_scale()  # raw units -> m
+        dev = prof.get_device()
+        usb = dev.get_info(rs.camera_info.usb_type_descriptor) if dev.supports(rs.camera_info.usb_type_descriptor) else "?"
+        if usb.startswith("2"):  # starts fine, then no frames ever arrive: fail loudly instead
+            self.pipe.stop()
+            raise RuntimeError(f"RealSense is on USB {usb}: depth + color needs USB 3. Use a blue/SS port, "
+                               "the camera's own cable, and no hub.")
+        self.scale = dev.first_depth_sensor().get_depth_scale()  # raw units -> m
         self.align = rs.align(rs.stream.color)
         i = prof.get_stream(rs.stream.color).as_video_stream_profile().intrinsics
         self.fx, self.fy, self.cx, self.cy = i.fx, i.fy, i.ppx, i.ppy

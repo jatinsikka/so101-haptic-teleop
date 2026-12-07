@@ -72,6 +72,25 @@ class TouchRos : public rclcpp::Node {
         });
     timer_pub_ = create_wall_timer(10ms, [this] { publish(); });
     timer_log_ = create_wall_timer(2s, [this] { log_status(); });
+    // live: ros2 param set /touch_driver max_joint_speed 3.0  (or the tune window)
+    param_cb_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter>& ps) {
+      rcl_interfaces::msg::SetParametersResult r;
+      r.successful = true;
+      for (const auto& p : ps) {
+        const bool speed = p.get_name() == "max_joint_speed", accel = p.get_name() == "max_joint_accel";
+        if (!speed && !accel) continue;
+        const double v = p.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER ? p.as_int() : p.as_double();
+        const double lo = speed ? 0.1 : 1.0, hi = speed ? 4.0 : 60.0;
+        if (!(v >= lo && v <= hi)) {
+          r.successful = false;
+          r.reason = p.get_name() + " must be in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]";
+          return r;
+        }
+        (speed ? shared_.max_joint_speed : shared_.max_joint_accel) = v;
+        RCLCPP_INFO(get_logger(), "%s = %.2f (live)", p.get_name().c_str(), v);
+      }
+      return r;
+    });
   }
 
   const touch::Config& config() const { return cfg_; }
@@ -103,6 +122,7 @@ class TouchRos : public rclcpp::Node {
       c.map.sign[i] = sg[i];
     }
     c.max_joint_speed = num("max_joint_speed", c.max_joint_speed, 0.1, 4.0);
+    c.max_joint_accel = num("max_joint_accel", c.max_joint_accel, 1.0, 60.0);
     c.stylus_axis = static_cast<int>(std::min<int64_t>(std::max<int64_t>(declare_parameter("map.stylus_axis", 0), 0), 2));
     c.pitch_gain = num("map.pitch_gain", c.pitch_gain, -2.0, 2.0);
     c.roll_gain = num("map.roll_gain", c.roll_gain, -2.0, 2.0);
@@ -137,6 +157,9 @@ class TouchRos : public rclcpp::Node {
     c.obstacles_enabled = declare_parameter("obstacles.enabled", c.obstacles_enabled);
     c.obstacle_margin = num("obstacles.margin", c.obstacle_margin, 0.0, 0.10);
     c.gripper_radius = num("obstacles.gripper_radius", c.gripper_radius, 0.0, 0.08);
+    c.whole_arm = declare_parameter("obstacles.whole_arm", c.whole_arm);
+    c.forearm_radius = num("obstacles.forearm_radius", c.forearm_radius, 0.0, 0.08);
+    c.upper_arm_radius = num("obstacles.upper_arm_radius", c.upper_arm_radius, 0.0, 0.08);
     c.reach_enabled = declare_parameter("reach.enabled", c.reach_enabled);
     c.reach_stiffness = num("reach.stiffness", c.reach_stiffness, 0.0, kHardMaxStiffness_N_per_m);
     c.watchdog_s = num("follower_watchdog_s", c.watchdog_s, 0.02, 1.0);
@@ -259,6 +282,7 @@ class TouchRos : public rclcpp::Node {
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr sub_obstacles_, sub_temps_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_clear_;
   rclcpp::TimerBase::SharedPtr timer_pub_, timer_log_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_cb_;
 };
 
 int main(int argc, char** argv) {

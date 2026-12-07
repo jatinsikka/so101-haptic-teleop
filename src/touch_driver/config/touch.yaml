@@ -12,7 +12,9 @@ touch_driver:
       pitch_gain: -1.0       # stylus tilt -> gripper tilt (flip the sign if it tilts the wrong way; 0 = gripper keeps its angle)
       roll_gain: 1.0         # stylus twist -> wrist_roll
 
-    max_joint_speed: 2.0     # rad/s: the arm target never moves a joint faster than this (STS3215 ~4.7 rad/s)
+    max_joint_speed: 3.0     # rad/s: the arm target never moves a joint faster than this (STS3215 ~4.7 rad/s)
+    max_joint_accel: 12.0    # rad/s^2: and brakes no harder than this. Keep below the servo accel (100 = ~15 rad/s^2):
+                             # otherwise a fast stop overshoots and swings back. The launch sets it from the profile
     max_force_N: 2.5         # = hard cap. Touch: 0.88 N rated continuous, 3.3 N peak. Don't lean on the wall for long
     slew_N_per_s: 200.0      # = hard cap. Higher = crisper contact onset (a 400 N/m wall hit at 0.3 m/s rises at 120 N/s)
     engage_ramp_s: 0.5
@@ -43,7 +45,11 @@ touch_driver:
       enabled: true          # [o]. Act wherever the CBF filter runs (CBF mode, or [f])
       margin: 0.02           # m: extra gap between the gripper and each obstacle
       gripper_radius: 0.03   # m: half the gripper's width (jaws included). The whole wrist -> tip line is kept
-                             # radius + margin away. The forearm is NOT protected (needs the joint-space QP)
+                             # radius + margin away. Holding something wide? Raise it to cover the object too
+      whole_arm: true        # also forearm + upper arm vs obstacles, gripper body + elbow vs the wall.
+                             # false = the paper's setup: tip vs wall, gripper vs obstacles only
+      forearm_radius: 0.03   # m: half the forearm's thickness (elbow -> wrist)
+      upper_arm_radius: 0.03 # m: half the upper arm's thickness (shoulder -> elbow)
 
     reach:                   # feel the arm's reach and joint limits
       enabled: true

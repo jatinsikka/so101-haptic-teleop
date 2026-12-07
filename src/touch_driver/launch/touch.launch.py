@@ -26,6 +26,8 @@ def generate_launch_description():
                               description="true = the Touch may push (limits from touch.yaml)"),
         DeclareLaunchArgument("max_joint_speed", default_value="2.0",
                               description="rad/s cap on the arm target (node clamps to 0.1-4.0)"),
+        DeclareLaunchArgument("max_joint_accel", default_value="12.0",
+                              description="rad/s^2 braking limit on the arm target, below the servos' accel"),
         DeclareLaunchArgument("wall_mode", default_value="impedance",
                               description="start mode: off, impedance or cbf ([c] in the window cycles)"),
         Node(
@@ -39,6 +41,7 @@ def generate_launch_description():
                  "description_dir": str(desc),  # meshes for the window
                  "enable_force": ParameterValue(LaunchConfiguration("enable_force"), value_type=bool),
                  "max_joint_speed": ParameterValue(LaunchConfiguration("max_joint_speed"), value_type=float),
+                 "max_joint_accel": ParameterValue(LaunchConfiguration("max_joint_accel"), value_type=float),
                  "wall.mode": LaunchConfiguration("wall_mode")},
             ],
         ),

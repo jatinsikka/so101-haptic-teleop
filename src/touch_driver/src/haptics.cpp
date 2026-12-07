@@ -16,6 +16,7 @@
 //   7. shutdown: zero force, stop loop, then close device
 // Pacing: setForce...() waits for the device's 1 kHz servo tick; no sleep needed.
 #include "touch_driver/haptics.hpp"
+#include "touch_driver/arm_barriers.hpp"
 
 #include <cstdio>
 #include <sstream>
@@ -141,6 +142,7 @@ struct HapticApp::Impl {
     Vec3 side0{1, 0, 0};
     double twist = 0, twist_prev = 0;
     Arm5 q_target{};           // rate-limited (what the arm is told)
+    Arm5 qd_target{};          // its joint speeds [rad/s] (the limiter brakes with them)
     // wrist points (arm frame): hand = where the stylus says; cmd = commanded point that chases the
     // hand (eq. 7); proxy = cmd after the floor; ik = what the IK reaches; reached = q_target's
     Vec3 p_hand{}, p_cmd{}, p_proxy{}, p_ik{}, p_reached{};
@@ -150,7 +152,8 @@ struct HapticApp::Impl {
     double cbf_removed = 0;    // speed the CBF filter removed [m/s, arm side] = |cbf_delta|
     Vec3 cbf_delta{};          // u* - u, arm side (CBF force, eq. 23)
     int n_obstacles = 0, n_active = 0;
-    double obstacle_h = -1;    // gripper's distance to the nearest obstacle (margin included), -1 = none
+    double obstacle_h = -1;    // arm's distance to the nearest obstacle (margin included), -1 = none
+    const char* obstacle_link = "";  // which part of the arm is nearest
     bool filter_on = false, at_floor = false, clamped = false;
     double f_wall = 0, f_cbf = 0, f_track = 0;  // force components [N], for the window
     Vec3 F_prev{};
@@ -173,7 +176,8 @@ struct HapticApp::Impl {
   cShapeCylinder* obstacle_shapes[kMaxObstacles] = {};  // camera obstacles (orange)
   cShapeCylinder* margin_shapes[kMaxObstacles] = {};    // + the safety margin (faint)
   cLabel *status = nullptr, *info = nullptr, *help = nullptr, *banner = nullptr;
-  cLabel* temp_labels[6] = {};        // servo temperatures, top right
+  cLabel* temp_labels[6] = {};        // servo temperatures, a column on the right
+  cLabel* temp_header = nullptr;       // "servos OK, max 41 C" above them
   cLabel* toast = nullptr;             // big message for ~2 s after [c] or [1]-[5]
   cFontPtr big_font;
   Clock::time_point toast_until{};
@@ -271,6 +275,7 @@ struct HapticApp::Impl {
       L.ramp = 0.0;
       if (L.follower_live)  // anchor at the real arm -> no jump
         for (int i = 0; i < 5; ++i) L.q_target[i] = clamp(L.in.q_follower[i], arm.lo[i], arm.hi[i]);
+      L.qd_target = {};
       const ArmPose ap = forward(arm, L.q_target);
       L.map.touch_anchor = r.p;
       L.map.arm_anchor = ap.W;  // the hand drives the wrist point
@@ -292,6 +297,7 @@ struct HapticApp::Impl {
     L.filter_on = L.at_floor = L.clamped = false;
     if (!L.engaged) {
       if (L.follower_live) L.q_target = L.in.q_follower;
+      L.qd_target = {};
       const ArmPose ap = forward(arm, L.q_target);
       L.p_hand = L.p_cmd = L.p_proxy = L.p_reached = L.p_ik = ap.W;
       L.p_tool = ap.T;
@@ -312,20 +318,18 @@ struct HapticApp::Impl {
     // a. tracking (eq. 7): the commanded point chases the hand
     Vec3 u = mul(shared.cbf_gain.load(), sub(L.p_hand, L.p_cmd));
 
-    // b. CBF safety filter: in CBF mode, or in every mode with [f]. One barrier per surface:
-    //    the wall on the tip (eq. 16), each camera obstacle on the whole gripper (wrist -> tip).
-    //    u* = the closest command that obeys all of them (QP, eq. 22): see cbf_qp.
+    // b. CBF safety filter: in CBF mode, or in every mode with [f]. Barriers on the commanded arm
+    //    (arm_barriers.hpp): the wall on the gripper body + elbow (eq. 16), each camera obstacle on the
+    //    gripper, forearm and upper arm. u* = the closest command that obeys all of them (QP, eq. 22).
     L.filter_on = mode == FixtureMode::kCbf || shared.filter_always;
-    const Vec3 tip = add(L.p_cmd, to_tip);
-    Barrier b[1 + kMaxObstacles];
-    int m = 0;
-    b[m++] = plane_barrier(cfg.wall, tip);
-    L.obstacle_h = -1;
-    for (int i = 0; i < L.n_obstacles; ++i) {
-      b[m] = segment_cylinder_barrier(L.in.obstacles[i], L.p_cmd, tip, cfg.gripper_radius, cfg.obstacle_margin);
-      L.obstacle_h = L.obstacle_h < 0 ? b[m].h : std::min(L.obstacle_h, b[m].h);
-      ++m;
-    }
+    const ArmMotion am = arm_motion(arm, inverse(arm, L.p_cmd, phi, roll, L.q_target).q);
+    const ArmGeometry geom{cfg.gripper_radius, cfg.forearm_radius, cfg.upper_arm_radius, cfg.obstacle_margin,
+                           cfg.whole_arm};
+    Barrier b[2 + 3 * kMaxObstacles];
+    Nearest closest;
+    const int m = arm_barriers(am, cfg.wall, L.in.obstacles.data(), L.n_obstacles, geom, b, &closest);
+    L.obstacle_h = closest.h;
+    L.obstacle_link = closest.link;
     if (L.filter_on) {
       const QpResult q = cbf_qp(b, m, u, shared.cbf_alpha.load());
       L.cbf_delta = q.delta;  // -> CBF force (eq. 23), step 5
@@ -353,9 +357,11 @@ struct HapticApp::Impl {
     L.clamped = ik.clamped;
     L.p_ik = ik.reached;
 
-    // joint rate limit: no IK jump reaches the arm faster than max_joint_speed
-    const double step = cfg.max_joint_speed * clamp(dt, 0.0, 0.002);
-    for (int i = 0; i < 5; ++i) L.q_target[i] += clamp(ik.q[i] - L.q_target[i], -step, step);
+    // joint limiter: at most max_joint_speed, and never asks a joint to stop faster than its servo can brake
+    // (max_joint_accel < the servo's accel), so a fast stop or a barrier doesn't overshoot and swing back
+    for (int i = 0; i < 5; ++i)
+      accel_limited_step(L.q_target[i], L.qd_target[i], ik.q[i], shared.max_joint_speed, shared.max_joint_accel,
+                         clamp(dt, 0.0, 0.002));
     const ArmPose ap = forward(arm, L.q_target);
     L.p_reached = ap.W;
     L.p_tool = ap.T;
@@ -441,6 +447,7 @@ struct HapticApp::Impl {
     s.n_obstacles = L.n_obstacles;
     s.n_active = L.n_active;
     s.obstacle_h = L.obstacle_h;
+    s.obstacle_link = L.obstacle_link;
     s.obstacles_age = L.in.obstacles_stamp == Clock::time_point{} ? -1.0
         : std::chrono::duration<double>(Clock::now() - L.in.obstacles_stamp).count();
     s.cbf_gain = shared.cbf_gain.load();
@@ -555,12 +562,14 @@ struct HapticApp::Impl {
       l = new cLabel(font);
       camera->m_frontLayer->addChild(l);
     }
+    temp_header = new cLabel(font);
+    camera->m_frontLayer->addChild(temp_header);
     big_font = NEW_CFONT_CALIBRI_40();
     toast = new cLabel(big_font);
     toast->setShowEnabled(false);
     camera->m_frontLayer->addChild(toast);
-    help->setText("button 1 = engage  |  released: [c] mode OFF/IMPEDANCE/CBF  [f] filter always  [h] rubber band  [o] obstacles  [p] park arm  |  "
-                  "anytime: Up/Down K  Left/Right alpha  [1]-[5] K/alpha 0.5/1/2/3/5  |  [q] quit");
+    help->setText("hold button 1 = drive   [c] mode  [f] filter  [h] band  [o] obstacles  [p] park  [1]-[5] K/alpha  [q] quit");
+    help->m_fontColor.set(0.6f, 0.6f, 0.6f);
   }
 
   void update_scene() {
@@ -613,67 +622,88 @@ struct HapticApp::Impl {
       margin_shapes[i]->setHeight(c.z_top + mg);
     }
 
+    // Three short lines, top left: mode / what's happening now / obstacles. Long explanations go to the pop-up.
+    std::ostringstream md;
+    md.setf(std::ios::fixed);
+    md.precision(1);
+    md << (cfg.enable_force ? "" : "FORCES OFF   ") << "MODE " << mode_name(s.mode);
+    if (s.mode == FixtureMode::kCbf || shared.filter_always) md << "   K/alpha " << s.cbf_gain / s.cbf_alpha;
+    if (shared.filter_always && s.mode != FixtureMode::kCbf) md << "   (filter on)";
+    banner->setText(md.str());
+    banner->m_fontColor.set(std::min(1.0f, rgb[0] + 0.2f), std::min(1.0f, rgb[1] + 0.2f), std::min(1.0f, rgb[2] + 0.2f));
+
     std::ostringstream st;
     st.setf(std::ios::fixed);
-    st.precision(0);
-    if (s.fault)
-      st << "FAULT: " << fault_name(s.fault_reason) << "  (release button 1, ros2 service call /touch/clear_fault std_srvs/srv/Trigger)";
-    else if (s.engaged)
-      st << "ENGAGED" << (cfg.enable_force ? "" : " (forces disabled)") << (s.hand_in_wall ? "  HAND PAST WALL" : "")
-         << (s.cbf_removed > 0.001 ? "  CBF ACTIVE" : "") << (s.at_floor ? "  AT FLOOR" : "")
-         << (s.obstacle_h >= 0 && s.obstacle_h < 0.005 ? "  AT OBSTACLE" : "")
-         << (s.clamped ? "  AT REACH/JOINT LIMIT" : "");
-    else
-      st << (cfg.enable_force ? "free: press button 1 to engage" : "read-only (forces disabled): press button 1 to move the ghost");
-    st << "   |  haptics " << s.rate_hz << " Hz  graphics " << graphics_rate.getFrequency() << " Hz";
+    st.precision(1);
+    if (s.fault) {
+      st << "FAULT: " << fault_name(s.fault_reason) << " - release button 1";
+    } else if (s.engaged) {
+      st << "DRIVING";
+      if (s.at_floor) st << "  -  at the floor";
+      else if (s.obstacle_h >= 0 && s.obstacle_h < 0.005) st << "  -  held by obstacle (" << s.obstacle_link << ")";
+      else if (s.cbf_removed > 0.001) st << "  -  CBF holding back";
+      else if (s.hand_in_wall) st << "  -  hand past the wall";
+      if (s.clamped) st << "  -  at reach limit";
+      if (norm(s.force) > 0.05) st << "   force " << norm(s.force) << " N";
+    } else {
+      st << "free  -  hold button 1 to drive";
+    }
+    if (!s.follower_live) st << "   (real arm not heard)";
+    if (s.rate_hz > 0 && s.rate_hz < 800) st << "   haptics slow: " << static_cast<int>(s.rate_hz) << " Hz";
     status->setText(st.str());
+    status->m_fontColor.set(0.92f, 0.92f, 0.92f);
+    if (s.fault) status->m_fontColor.set(1.0f, 0.3f, 0.3f);
 
     std::ostringstream nf;
     nf.setf(std::ios::fixed);
-    nf.precision(3);
-    nf.precision(2);
-    nf << "force " << norm(s.force) << " N  (wall " << s.f_wall << "  CBF " << s.f_cbf << "  rubber band " << s.f_track
-       << (s.tracking_on ? "" : " off") << ")   follower " << (s.follower_live ? "live" : "not heard");
-    if (!shared.obstacles_on)
-      nf << "   obstacles OFF [o]";
-    else if (s.obstacles_age < 0)
-      nf << "   obstacles: no camera";
+    nf.precision(1);
+    if (!shared.obstacles_on) nf << "obstacles off";
+    else if (s.obstacles_age < 0) nf << "obstacles: no camera";
+    else if (s.obstacles_age > 1.0) nf << "obstacles: camera stopped (" << static_cast<int>(s.obstacles_age) << " s)";
     else {
-      nf << "   obstacles " << s.n_obstacles;
-      if (s.obstacle_h >= 0) nf << " (nearest " << s.obstacle_h * 100 << " cm)";
-      if (s.obstacles_age > 1.0) nf << "  camera " << s.obstacles_age << " s old";
-      if (s.n_obstacles > 0 && !s.filter_on) nf << "  [CBF mode or f to use them]";
+      nf << "obstacles " << s.n_obstacles;
+      if (*s.obstacle_link) nf << "   nearest: " << s.obstacle_link << " " << s.obstacle_h * 100 << " cm";
+      if (s.n_obstacles > 0 && !s.filter_on) nf << "   (CBF mode or [f] to use them)";
     }
     info->setText(nf.str());
-
-    // Banner: the mode and its parameters, always, in the wall's color (+ a warning if forces are off).
-    banner->setText(std::string(cfg.enable_force ? "" : "FORCES OFF (read-only)  |  ") +
-                    mode_text(s.mode, s.cbf_gain, s.cbf_alpha, shared.filter_always));
-    banner->m_fontColor.set(std::min(1.0f, rgb[0] + 0.2f), std::min(1.0f, rgb[1] + 0.2f), std::min(1.0f, rgb[2] + 0.2f));
-    banner->setShowEnabled(true);
+    info->m_fontColor.set(0.7f, 0.7f, 0.7f);
 
     const int h = viewport ? viewport->getDisplayHeight() : 600;
     const int wd = viewport ? viewport->getDisplayWidth() : 1100;
-    banner->setLocalPos(15, h - 30);  // top row: the mode (left), motor temperatures (right)
+    banner->setLocalPos(15, h - 30);
     status->setLocalPos(15, h - 55);
     info->setLocalPos(15, h - 80);
     help->setLocalPos(15, 12);
-    // servo temperatures, top right: grey, orange from 45 C, red from the warning (48 C)
-    static const char* kShort[6] = {"pan", "lift", "elbow", "wrist", "roll", "grip"};
+
+    // Servo temperatures: their own column on the right, never under other text.
+    // grey = fine, orange from 45 C, red from the warning (48 C), "STOP" at the cutoff (55 C).
+    static const char* kName[6] = {"pan  ", "lift ", "elbow", "wrist", "roll ", "grip "};
     const bool temps_live = s.temps_age >= 0 && s.temps_age < 3.0;
-    int x = wd - 15;
-    for (int i = 5; i >= 0; --i) {
+    double hottest = 0;
+    for (double t : s.temps) hottest = std::max(hottest, t);
+    auto color = [](cLabel* l, double t) {
+      if (t >= kTempWarnC) l->m_fontColor.set(1.0f, 0.25f, 0.25f);
+      else if (t >= kTempWarnC - 3) l->m_fontColor.set(1.0f, 0.65f, 0.2f);
+      else l->m_fontColor.set(0.6f, 0.85f, 0.6f);
+    };
+    std::ostringstream hd;
+    if (!temps_live) hd << "servo temps: --";
+    else if (hottest >= kTempStopC) hd << "SERVO OVERHEAT";
+    else if (hottest >= kTempWarnC) hd << "servos HOT - ease off";
+    else if (hottest >= kTempWarnC - 3) hd << "servos warm";
+    else hd << "servos OK";
+    temp_header->setText(hd.str());
+    if (temps_live) color(temp_header, hottest);
+    else temp_header->m_fontColor.set(0.6f, 0.6f, 0.6f);
+    const int col = wd - 175;
+    temp_header->setLocalPos(col, h - 30);
+    for (int i = 0; i < 6; ++i) {
       std::ostringstream t;
-      t.setf(std::ios::fixed);
-      t.precision(0);
-      t << kShort[i] << " " << s.temps[i] << "C" << (s.temps[i] >= kTempStopC ? "!" : "");
+      t << kName[i] << "  " << static_cast<int>(s.temps[i]) << " C" << (s.temps[i] >= kTempStopC ? "  STOP" : "");
       cLabel* l = temp_labels[i];
       l->setText(t.str());
-      if (s.temps[i] >= kTempWarnC) l->m_fontColor.set(1.0f, 0.25f, 0.25f);
-      else if (s.temps[i] >= kTempWarnC - 3) l->m_fontColor.set(1.0f, 0.65f, 0.2f);
-      else l->m_fontColor.set(0.7f, 0.7f, 0.7f);
-      x -= static_cast<int>(l->getWidth()) + 14;
-      l->setLocalPos(x, h - 30);
+      color(l, s.temps[i]);
+      l->setLocalPos(col, h - 55 - 22 * i);
       l->setShowEnabled(temps_live);
     }
     toast->setShowEnabled(Clock::now() < toast_until);  // centered, a bit above the middle
@@ -863,6 +893,8 @@ void HapticApp::run(const std::function<bool()>& keep_running) {
   m.shared.obstacles_on = m.cfg.obstacles_enabled;
   m.shared.cbf_gain = m.cfg.cbf_gain;
   m.shared.cbf_alpha = m.cfg.cbf_alpha;
+  m.shared.max_joint_speed = m.cfg.max_joint_speed;
+  m.shared.max_joint_accel = m.cfg.max_joint_accel;
   if (!m.open_window()) {
     std::fprintf(stderr, "[touch] could not open the window (OpenGL/GLFW)\n");
     return;

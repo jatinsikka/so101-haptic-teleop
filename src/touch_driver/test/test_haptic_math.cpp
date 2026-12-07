@@ -228,21 +228,81 @@ static void test_gripper_side_sim() {
               margin * 1000);
 }
 
-// Worst case at 1 kHz: the wall + 8 obstacles on tip and wrist = 17 barriers, all pushing back.
+// Worst case at 1 kHz, whole arm: gripper body + elbow on the wall, 8 obstacles x 3 links = 26 barriers,
+// all close and all pushing back (none can be skipped).
 static void test_cbf_qp_time() {
-  Barrier b[17];
+  constexpr int m = 26;
+  Barrier b[m];
   b[0] = {{0, 0, 1}, 0.001};
-  for (int i = 1; i < 17; ++i) {
+  for (int i = 1; i < m; ++i) {
     const double a = 0.37 * i;
-    b[i] = {{std::cos(a) * 0.6, std::sin(a) * 0.6, 0.8}, 0.002 * i};
+    b[i] = {{std::cos(a) * 0.6, std::sin(a) * 0.6, 0.8}, 0.001 * i};
   }
   const auto t0 = std::chrono::steady_clock::now();
-  const int n = 2000;
+  const int n = 1000;
   double sink = 0;
-  for (int k = 0; k < n; ++k) sink += cbf_qp(b, 17, {0.3, -0.2, -1.0 - 1e-4 * k}, 3.0).u_safe[2];
+  for (int k = 0; k < n; ++k) sink += cbf_qp(b, m, {0.3, -0.2, -1.0 - 1e-4 * k}, 3.0).u_safe[2];
   const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
-  CHECK(us < 200.0, "cbf_qp with 17 barriers took %.0f us (budget 1000 per tick)", us);
-  std::printf("cbf_qp worst case (17 barriers): %.0f us per call%s\n", us, sink == 42 ? "!" : "");
+  CHECK(us < 400.0, "cbf_qp with %d barriers took %.0f us (budget 1000 per tick)", m, us);
+  std::printf("cbf_qp worst case (%d barriers): %.0f us per call%s\n", m, us, sink == 42 ? "!" : "");
+}
+
+// Skipping rules that can't be active must not change the answer: no safe command near u* is closer to u.
+static void test_cbf_qp_skip() {
+  std::mt19937 rng(3);
+  std::uniform_real_distribution<double> U(-1, 1), H(0.0, 0.3);
+  double worst = 0;
+  for (int t = 0; t < 300; ++t) {
+    Barrier b[10];
+    for (auto& r : b) r = {{U(rng), U(rng), U(rng)}, H(rng)};
+    const Vec3 u{2 * U(rng), 2 * U(rng), 2 * U(rng)};
+    const QpResult q = cbf_qp(b, 10, u, 3.0);
+    for (int k = 0; k < 200; ++k) {
+      const Vec3 v{q.u_safe[0] + 0.05 * U(rng), q.u_safe[1] + 0.05 * U(rng), q.u_safe[2] + 0.05 * U(rng)};
+      bool ok = true;
+      for (const auto& r : b) ok = ok && dot(r.grad, v) >= -3.0 * r.h;
+      if (ok) worst = std::max(worst, norm(sub(q.u_safe, u)) - norm(sub(v, u)));
+    }
+  }
+  CHECK(worst < 1e-9, "skipping rules changed the answer: a safe command %.2e closer exists", worst);
+}
+
+
+// Fast stop: the hand sweeps a joint at full speed, then stops dead. The servo is modelled as what a wobble
+// means: an underdamped position loop (rings at ~5 Hz, damping ratio 0.3). Old limiter: speed only, so the
+// command stops in one tick and kicks the servo into ringing. New: the command brakes at 12 rad/s^2, a gentler
+// kick: less overshoot. The rest of the wobble is the servo's own damping (its D gain).
+static void test_braking_limiter() {
+  const double dt = 0.001, v_max = 2.0, a_cmd = 12.0, goal_end = 0.6;
+  const double wn = 2 * 3.14159 * 5.0, zeta = 0.3;
+  auto run = [&](bool braking, double& worst_v, double& worst_a) {
+    double q = 0, v = 0, th = 0, w = 0, top = 0, v_prev = 0;
+    worst_v = worst_a = 0;
+    for (int i = 0; i < 4000; ++i) {
+      const double goal = std::min(goal_end, 4.0 * i * dt);  // hand faster than the arm, then stops dead
+      if (braking) {
+        accel_limited_step(q, v, goal, v_max, a_cmd, dt);
+      } else {
+        const double q0 = q;
+        q += clamp(goal - q, -v_max * dt, v_max * dt);
+        v = (q - q0) / dt;
+      }
+      worst_v = std::max(worst_v, std::fabs(v));
+      worst_a = std::max(worst_a, std::fabs(v - v_prev) / dt);
+      v_prev = v;
+      w += (wn * wn * (q - th) - 2 * zeta * wn * w) * dt;  // the servo
+      th += w * dt;
+      top = std::max(top, th);
+    }
+    CHECK(std::fabs(q - goal_end) < 1e-4, "command settles on the goal: %g", q);
+    return top - goal_end;
+  };
+  double v1, a1, v2, a2;
+  const double old_past = run(false, v1, a1), new_past = run(true, v2, a2);
+  CHECK(v2 <= v_max + 1e-9 && a2 <= a_cmd + 1e-6, "limits: %g rad/s, %g rad/s^2", v2, a2);
+  CHECK(new_past < 0.5 * old_past, "servo overshoot old %g, new %g rad", old_past, new_past);
+  std::printf("fast stop (5 Hz servo): overshoot %.1f deg with the old limiter, %.1f deg with braking\n",
+              old_past * 57.3, new_past * 57.3);
 }
 
 int main() {
@@ -256,6 +316,8 @@ int main() {
   test_cbf_obstacle_sim();
   test_gripper_side_sim();
   test_cbf_qp_time();
+  test_cbf_qp_skip();
+  test_braking_limiter();
   std::printf(failures ? "%d FAILURE(S)\n" : "all haptic_math tests passed\n", failures);
   return failures ? 1 : 0;
 }

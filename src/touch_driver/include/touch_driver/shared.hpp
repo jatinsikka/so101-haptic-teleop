@@ -40,6 +40,7 @@ struct Config {
   bool enable_force = false;   // false = only zero force is ever sent
   WorkspaceMap map;            // scale + axis signs (anchors set at runtime). The hand drives the wrist point
   double max_joint_speed = 2.0;  // rad/s, rate limit on the arm target
+  double max_joint_accel = 12.0; // rad/s^2, keep below the servos' accel (100 = ~15 rad/s^2) so they never overshoot
   int stylus_axis = 0;         // column of the Touch rotation matrix along the stylus
   double pitch_gain = 1.0;     // stylus pitch -> tool pitch (0 = hold wrist)
   double roll_gain = 1.0;      // stylus twist -> wrist_roll
@@ -66,6 +67,9 @@ struct Config {
   bool obstacles_enabled = true;     // [o]
   double obstacle_margin = 0.02;     // m: extra gap kept between the gripper and each cylinder
   double gripper_radius = 0.03;      // m: half the gripper's width around its wrist -> tip line (jaws included)
+  bool whole_arm = true;             // also forearm + upper arm vs obstacles, gripper body + elbow vs the wall
+  double forearm_radius = 0.03;      // m: half the forearm's thickness (elbow -> wrist)
+  double upper_arm_radius = 0.03;    // m: half the upper arm's thickness (shoulder -> elbow)
   bool reach_enabled = true;   // spring toward what the arm can reach
   double reach_stiffness = 100.0;
 
@@ -110,7 +114,8 @@ struct HapticState {
   std::array<Cylinder, kMaxObstacles> obstacles{};  // as used this tick (for drawing)
   int n_obstacles = 0, n_active = 0;   // obstacles in use; barriers holding the arm back
   double obstacles_age = -1;           // s since the last /perception/obstacles, -1 = never
-  double obstacle_h = -1;              // gripper's distance to the nearest obstacle (margin included) [m], -1 = none
+  double obstacle_h = -1;              // arm's distance to the nearest obstacle (margin included) [m], -1 = none
+  const char* obstacle_link = "";      // which part of the arm is nearest
   std::array<double, 6> temps{};       // servo temperatures [C]
   double temps_age = -1;               // s since the last reading, -1 = never
   double cbf_gain = 0, cbf_alpha = 0;  // live K and alpha [1/s]
@@ -136,6 +141,8 @@ struct Shared {
   std::atomic<double> cbf_alpha{3.33};     // Left/Right, [1]-[5] = K/alpha presets
   std::atomic<int> park_requests{0};       // [p]: +1 per press; touch_node sends /leader/park
   std::atomic<bool> obstacles_on{true};    // [o]
+  std::atomic<double> max_joint_speed{2.0};  // rad/s   live: ros2 param set / the tune window
+  std::atomic<double> max_joint_accel{12.0}; // rad/s^2 live: same
 };
 
 }  // namespace touch
