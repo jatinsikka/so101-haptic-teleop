@@ -6,3 +6,4 @@ camera_snapshots/
 __pycache__/
 *.pyc
 aruco_tag*.png
+.venv/
