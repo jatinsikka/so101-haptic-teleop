@@ -25,6 +25,8 @@ setup(
             "find_ports = so101_teleop.tools:find_ports",
             "find_cameras = so101_teleop.tools:find_cameras",
             "release = so101_teleop.tools:release",
+            "tune = so101_teleop.tune:main",
+            "servo_sweep = so101_teleop.servo_sweep:main",
         ],
     },
 )

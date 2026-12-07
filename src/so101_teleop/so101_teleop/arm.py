@@ -137,9 +137,9 @@ class Arm:
         self._writer.txPacket()
         return targets
 
-    def configure(self, p_gain=None, d_gain=None, speed=None, accel=None, torque_limit=None):
-        """Write servo-loop settings to all six servos (RAM, lost on power-off)."""
-        for i in IDS:
+    def configure(self, p_gain=None, d_gain=None, speed=None, accel=None, torque_limit=None, joints=range(6)):
+        """Write servo-loop settings to the servos in `joints` (default all six). RAM, lost on power-off."""
+        for i in (IDS[j] for j in joints):
             if p_gain is not None:
                 self._write(i, P_COEFFICIENT, 1, p_gain)
             if d_gain is not None:

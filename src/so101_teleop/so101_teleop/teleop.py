@@ -29,6 +29,7 @@ import time
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rcl_interfaces.msg import SetParametersResult
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray
 
@@ -83,6 +84,7 @@ class Teleop(Node):
         if self.cbf is not None:
             self.create_subscription(Float64MultiArray, "/perception/obstacles", self.on_obstacles, 10)
         self.pub = self.create_publisher(JointState, "/follower/joint_commands", 10)
+        self.add_on_set_parameters_callback(self.on_params)  # max_speed live (the tune window)
         self.create_timer(1.0 / self.rate_hz, self.loop)
         self.get_logger().info(f"teleop: max {self.max_step * self.rate_hz:.1f} rad/s per joint, "
                                f"gripper from {self.gripper_source}"
@@ -112,6 +114,16 @@ class Teleop(Node):
         ok = (np.isfinite(rows).all(axis=1) & (rows[:, 2] > 0) & (rows[:, 2] < 0.3) & (rows[:, 3] > 0)
               & (rows[:, 3] < 0.5) & (np.hypot(rows[:, 0], rows[:, 1]) < 1.0))
         self.cbf.obstacles = rows[ok][:8]
+
+    def on_params(self, params):
+        for p in params:
+            if p.name == "max_speed":
+                if not isinstance(p.value, (int, float)) or not 0.1 <= p.value <= 6.0:
+                    return SetParametersResult(successful=False, reason="max_speed must be 0.1-6.0 rad/s")
+                self.max_step = float(p.value) / self.rate_hz
+                if self.cbf is not None:
+                    self.cbf.v_max = float(p.value)
+        return SetParametersResult(successful=True)
 
     def on_hapkit(self, msg):
         self.hapkit_grip = msg.data

@@ -28,7 +28,7 @@ def nodes(context):
     p = pick(get)
     if not get("accel"):
         p["accel"] = 254  # no servo ramp: the smoothing below does it
-    print(f"[leader_teleop] leader {get('leader_port')} -> follower {get('port')} | servo P {p['p_gain']} "
+    print(f"[leader_teleop] profile {p['name']} | leader {get('leader_port')} -> follower {get('port')} | servo P {p['p_gain']} "
           f"D {p['d_gain']} accel {p['accel']} | smooth {get('smooth_hz')} Hz | {p['teleop_speed']} rad/s | "
           f"CBF {get('cbf')} | "
           f"{'MOVES' if move else 'read-only'}")
@@ -37,6 +37,7 @@ def nodes(context):
              output="screen",
              parameters=[{"port": get("port"), "can_move": move, "hold_on_start": move, "release_on_exit": False,
                           "p_gain": p["p_gain"], "d_gain": p["d_gain"], "accel": p["accel"], "speed": p["speed"],
+                          "p_gains": p["p_gains"], "d_gains": p["d_gains"], "accels": p["accels"],
                           "torque_limit": p["torque_limit"]}]),
         Node(package="so101_teleop", executable="so101_driver", name="driver", namespace="leader_arm",
              output="screen", parameters=[{"port": get("leader_port"), "can_move": False}]),  # read only
@@ -54,6 +55,7 @@ def generate_launch_description():
         DeclareLaunchArgument("port", default_value="COM3", description="follower (12 V)"),
         DeclareLaunchArgument("leader_port", default_value="COM5", description="leader arm (5 V)"),
         DeclareLaunchArgument("move", default_value="false", description="true = the follower may move"),
+        DeclareLaunchArgument("profile", default_value="stable", description="stable | normal | fast"),
         DeclareLaunchArgument("fast", default_value="false", description="true = reactive profile"),
         DeclareLaunchArgument("smooth_hz", default_value="8.0", description="leader target low-pass [Hz], 0 = off"),
         DeclareLaunchArgument("cbf", default_value="true", description="joint-space CBF: wall + obstacles"),

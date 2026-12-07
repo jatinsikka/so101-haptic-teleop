@@ -7,13 +7,16 @@ Topics are relative, so the namespace applies (/follower/joint_states).
 
 Parameters  port "COM3" | rate_hz 100 | can_move false (= never writes) | hold_on_start
             p_gain, d_gain, speed, accel, torque_limit (-1 = leave as is) | release_on_exit
+            p_gains, d_gains, accels: 6 ints each, per joint on top of the shared values (-1 = shared)
 
 Only the timer touches the serial port; the subscriber just stores the latest command.
+p_gain, d_gain, accel can be changed live (ros2 param set, or the tune window): the timer writes them.
 """
 
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rcl_interfaces.msg import SetParametersResult
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray
 
@@ -31,6 +34,7 @@ class So101Driver(Node):
         hold_on_start = bool(self.declare_parameter("hold_on_start", False).value)
         gains = {k: int(self.declare_parameter(k, -1).value)
                  for k in ("p_gain", "d_gain", "speed", "accel", "torque_limit")}
+        per_joint = {k: list(self.declare_parameter(k, [-1] * 6).value) for k in ("p_gains", "d_gains", "accels")}
         self.release_on_exit = bool(self.declare_parameter("release_on_exit", False).value)
 
         self.arm = Arm(port, can_move=self.can_move)  # can_move=False: every write is a no-op
@@ -40,6 +44,12 @@ class So101Driver(Node):
         self.ticks = 0
         if self.can_move:
             self.arm.configure(**{k: v for k, v in gains.items() if v >= 0})
+            for j in range(6):  # then the per-joint values
+                pj = {name: per_joint[k][j] for k, name in (("p_gains", "p_gain"), ("d_gains", "d_gain"),
+                                                          ("accels", "accel")) if per_joint[k][j] >= 0}
+                if pj:
+                    self.arm.configure(**pj, joints=[j])
+                    self.get_logger().info(f"{JOINTS[j]}: {pj}")
             if hold_on_start:  # goal = here, then torque on: nothing jumps
                 self.arm.hold_here()
                 self.torque_on = [True] * 6
@@ -47,9 +57,19 @@ class So101Driver(Node):
         self.pub = self.create_publisher(JointState, "joint_states", 10)
         self.pub_temp = self.create_publisher(Float64MultiArray, "temperatures", 10)
         self.create_subscription(JointState, "joint_commands", self.on_command, 10)
+        self.gains_pending = {}  # live gain changes, written by loop() (the only one on the serial port)
+        self.add_on_set_parameters_callback(self.on_params)
         self.create_timer(1.0 / rate_hz, self.loop)
         self.get_logger().info(f"{port}: {self.arm.voltage():.1f} V | "
                                f"{'CAN MOVE' if self.can_move else 'read-only'} | {rate_hz:.0f} Hz")
+
+    def on_params(self, params):
+        for p in params:
+            if p.name in ("p_gain", "d_gain", "accel"):
+                if not isinstance(p.value, int) or not 0 <= p.value <= 254:
+                    return SetParametersResult(successful=False, reason=f"{p.name} must be an int 0-254")
+                self.gains_pending[p.name] = p.value
+        return SetParametersResult(successful=True)
 
     def on_command(self, msg):
         if len(msg.position) != 6:
@@ -92,7 +112,16 @@ class So101Driver(Node):
             except RuntimeError:
                 pass
 
-        # 3. apply the latest command once
+        # 3. live gain changes
+        if self.gains_pending and self.can_move:
+            gains, self.gains_pending = self.gains_pending, {}
+            try:
+                self.arm.configure(**gains)
+                self.get_logger().info(f"servo gains now {gains} (live)")
+            except RuntimeError as e:
+                self.get_logger().warn(f"gain change failed: {e}")
+
+        # 4. apply the latest command once
         if self.cmd is None or not self.can_move or self.overheated:
             return
         cmd, self.cmd = self.cmd, None

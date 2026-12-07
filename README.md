@@ -48,9 +48,10 @@ ros2 run so101_teleop release COM3                                     # torque 
 |---|---|---|
 | `move` | false | true = the real arm may move |
 | `enable_force` | false | true = the Touch may push |
-| `fast` | false | true = 4 rad/s, servo P 28 / D 24, accel 254 (normal: 2 rad/s, P 24 / D 32, accel 100) |
+| `profile` | stable | `stable`: 2.5 rad/s, servo P 24 / D 24, accel 100, elbow + wrist P 28: calm, the old feel. `normal`: 3 rad/s, P 24 / D 16, accel 160 + per-joint lift/elbow/wrist (from `servo_sweep`): snappier, can wobble when reaching out. `fast`: 4 rad/s, P 28 / D 16, accel 254. The arm target brakes at 80 % of the servo accel (12 / 20 / 31 rad/s²). Servo D ≥ ~32 makes these servos buzz |
+| `fast` | false | true = `profile:=fast` |
 | `wall_mode` | impedance | start in `off`, `impedance` or `cbf` (key `c` cycles) |
-| `p_gain`, `d_gain`, `accel`, `torque_limit` | profile | servo overrides, e.g. `p_gain:=32 accel:=60` |
+| `p_gain`, `d_gain`, `accel`, `torque_limit` | profile | servo overrides, e.g. `p_gain:=20 accel:=120` |
 
 **Leader arm:** joint to joint, smoothed (8 Hz), through a **joint-space CBF** (paper eq. 22,
 `so101_teleop/cbf.py`): the wall, camera obstacles (gripper *and* forearm) and joint limits. No forces: the
@@ -74,7 +75,9 @@ The paper's three conditions, then its main result. Same quick downward move eac
    Then `↑↓` and `←→` change K and α separately: higher K = the arm follows more tightly; higher α = it may
    approach the wall faster.
 5. **Obstacles** (needs `ros2 run so101_perception obstacles`): put a box on the table, CBF mode. Drive the
-   gripper at it: it stops 2 cm short and slides around it, and you feel it push you aside. `o` turns them off.
+   gripper at it: it stops 2 cm short and slides around it, and you feel it push you aside. Reach over a tall
+   box and lower the wrist: the **forearm** stops above it too (whole-arm barriers; the info line names the
+   nearest link). `o` turns them off.
 6. *(Optional)* `f`: the CBF filter in every mode, which is how the paper ran its user study. OFF and IMPEDANCE now
    also stop at the wall; only the force differs.
 
