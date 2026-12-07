@@ -157,6 +157,8 @@ struct HapticApp::Impl {
     bool filter_on = false, at_floor = false, clamped = false;
     double f_wall = 0, f_cbf = 0, f_track = 0;  // force components [N], for the window
     Vec3 F_prev{};
+    Transient transient;       // contact "click" when the hand hits a barrier
+    double prev_hand_depth = 0, prev_obstacle_h = -1;
     double rate_hz = 0;
     std::uint64_t ticks = 0;
   } L;
@@ -188,7 +190,40 @@ struct HapticApp::Impl {
   Impl(Shared& s, const Config& c, const PlanarArm& a, const RobotModel& m) : shared(s), cfg(c), arm(a), model(m) {}
 
   // ================================================================ haptic loop
-  static void trampoline(void* self) { static_cast<Impl*>(self)->haptic_loop(); }
+  static void trampoline(void* self) {
+    auto* m = static_cast<Impl*>(self);
+    m->cfg.viewer ? m->viewer_loop() : m->haptic_loop();
+  }
+
+  // Viewer mode (no Touch): every 5 ms, the leader arm's pose becomes the ghost; the real arm, wall,
+  // obstacles and temps are drawn as usual. No forces, nothing published to the arm.
+  void viewer_loop() {
+    finished = false;
+    L.q_target = cfg.home;
+    const Reading still{};  // no stylus
+    while (running) {
+      const Clock::time_point now = Clock::now();
+      read_ros(now, false);
+      const bool leader_live = std::chrono::duration<double>(now - L.in.leader_stamp).count() < 0.5;
+      if (leader_live) L.q_target = L.in.q_leader;
+      const ArmPose ap = forward(arm, L.q_target);
+      L.p_hand = L.p_reached = ap.W;
+      L.p_tool = ap.T;
+      const ArmGeometry geom{cfg.gripper_radius, cfg.forearm_radius, cfg.upper_arm_radius, cfg.obstacle_margin,
+                             cfg.whole_arm};
+      Barrier b[2 + 3 * kMaxObstacles];
+      Nearest closest;  // how close the LEADER's pose is to the obstacles (the real arm is held back by the CBF)
+      arm_barriers(arm_motion(arm, L.q_target), cfg.wall, L.in.obstacles.data(), L.n_obstacles, geom, b, &closest);
+      L.obstacle_h = closest.h;
+      L.obstacle_link = closest.link;
+      L.engaged = leader_live;  // "driving" in the window
+      L.rate_hz = 200;
+      ++L.ticks;
+      publish_state({0, 0, 0}, still);
+      cSleepMs(5);
+    }
+    finished = true;
+  }
 
   void haptic_loop() {
     finished = false;
@@ -372,10 +407,27 @@ struct HapticApp::Impl {
     const double dtc = clamp(dt, 1e-4, 0.002);
     // velocity estimate is noisy; noise x damping = "sandpaper". Low-pass it first.
     L.v_filt = add(L.v_filt, mul(lowpass_alpha(cfg.velocity_lpf_hz, dtc), sub(r.v, L.v_filt)));
-    if (!L.engaged) return {0, 0, 0};
+    if (!L.engaged) {
+      L.transient = Transient{};
+      return {0, 0, 0};
+    }
     const Vec3& v = L.v_filt;
     const Vec3 n = arm_dir_to_touch(L.map, cfg.wall.normal);  // wall normal, touch frame
     const FixtureMode mode = static_cast<FixtureMode>(shared.mode.load());
+
+    // contact transient trigger (IMPEDANCE / CBF): the hand's tip crosses into the wall, or the arm gets
+    // stopped by an obstacle (CBF). Impact speed: the hand into the wall / the speed the filter blocks.
+    if (cfg.transient_enabled && shared.transients_on && mode != FixtureMode::kOff) {
+      if (L.hand_depth > 0.0 && L.prev_hand_depth <= 0.0)
+        transient_hit(L.transient, n, -dot(v, n), cfg.transient_gain, cfg.transient_max_N, cfg.transient_lockout_s);
+      const bool held = L.obstacle_h >= 0 && L.obstacle_h < 0.002;
+      const bool was_held = L.prev_obstacle_h >= 0 && L.prev_obstacle_h < 0.002;
+      if (mode == FixtureMode::kCbf && held && !was_held && L.cbf_removed > 1e-9)
+        transient_hit(L.transient, arm_dir_to_touch(L.map, mul(1.0 / L.cbf_removed, L.cbf_delta)),
+                      L.cbf_removed / L.map.scale, cfg.transient_gain, cfg.transient_max_N, cfg.transient_lockout_s);
+    }
+    L.prev_hand_depth = L.hand_depth;
+    L.prev_obstacle_h = L.obstacle_h;
     L.f_wall = L.f_cbf = L.f_track = 0.0;
     Vec3 F = mul(-cfg.free_damping, v);  // light damping everywhere
 
@@ -418,7 +470,14 @@ struct HapticApp::Impl {
     Vec3 out{0, 0, 0};
     if (cfg.enable_force && L.engaged && !L.fault && !safe_force(F, L.F_prev, cfg.max_force_N, cfg.slew_N_per_s, dt, out))
       latch(Fault::kBadForce);  // out is zero
-    L.F_prev = out;
+    L.F_prev = out;  // the slew limit tracks the smooth force only
+    // contact transient on top (not slew-limited: that would smooth it away), then the same |F| cap
+    const Vec3 click = transient_force(L.transient, cfg.transient_freq_hz, cfg.transient_decay_ms / 1000.0, dt);
+    if (cfg.enable_force && L.engaged && !L.fault && finite(click)) {
+      out = add(out, click);
+      const double mx = clamp(cfg.max_force_N, 0.0, kHardMaxForce_N), m = norm(out);
+      if (m > mx) out = mul(mx / m, out);
+    }
     device->setForceAndTorqueAndGripperForce(cv(out), kZero, 0.0);  // blocks until servo tick
     return out;
   }
@@ -568,7 +627,8 @@ struct HapticApp::Impl {
     toast = new cLabel(big_font);
     toast->setShowEnabled(false);
     camera->m_frontLayer->addChild(toast);
-    help->setText("hold button 1 = drive   [c] mode  [f] filter  [h] band  [o] obstacles  [p] park  [1]-[5] K/alpha  [q] quit");
+    if (cfg.viewer) help->setText("leader arm view   [o] obstacles  [q] close the window");
+    else help->setText("hold button 1 = drive   [F1]-[F4] C1-C4   [c] mode  [f] filter  [h] band  [o] obstacles  [v] click  [p] park  [1]-[5] K/alpha  [q] quit");
     help->m_fontColor.set(0.6f, 0.6f, 0.6f);
   }
 
@@ -626,16 +686,25 @@ struct HapticApp::Impl {
     std::ostringstream md;
     md.setf(std::ios::fixed);
     md.precision(1);
-    md << (cfg.enable_force ? "" : "FORCES OFF   ") << "MODE " << mode_name(s.mode);
-    if (s.mode == FixtureMode::kCbf || shared.filter_always) md << "   K/alpha " << s.cbf_gain / s.cbf_alpha;
-    if (shared.filter_always && s.mode != FixtureMode::kCbf) md << "   (filter on)";
+    if (cfg.viewer) {
+      md << "LEADER ARM   |   " << (s.mode == FixtureMode::kCbf ? "CBF on (joint space)" : "no safety filter")
+         << "   |   no forces";
+    } else {
+      md << (cfg.enable_force ? "" : "FORCES OFF   ");
+      if (shared.condition > 0) md << condition_name(shared.condition) << "   |   ";
+      md << "MODE " << mode_name(s.mode);
+      if (s.mode == FixtureMode::kCbf || shared.filter_always) md << "   K/alpha " << s.cbf_gain / s.cbf_alpha;
+      if (shared.filter_always && s.mode != FixtureMode::kCbf) md << "   (filter on)";
+    }
     banner->setText(md.str());
     banner->m_fontColor.set(std::min(1.0f, rgb[0] + 0.2f), std::min(1.0f, rgb[1] + 0.2f), std::min(1.0f, rgb[2] + 0.2f));
 
     std::ostringstream st;
     st.setf(std::ios::fixed);
     st.precision(1);
-    if (s.fault) {
+    if (cfg.viewer) {
+      st << (s.engaged ? "ghost = the leader in your hand,  solid = the real arm" : "leader arm not heard");
+    } else if (s.fault) {
       st << "FAULT: " << fault_name(s.fault_reason) << " - release button 1";
     } else if (s.engaged) {
       st << "DRIVING";
@@ -649,7 +718,7 @@ struct HapticApp::Impl {
       st << "free  -  hold button 1 to drive";
     }
     if (!s.follower_live) st << "   (real arm not heard)";
-    if (s.rate_hz > 0 && s.rate_hz < 800) st << "   haptics slow: " << static_cast<int>(s.rate_hz) << " Hz";
+    if (!cfg.viewer && s.rate_hz > 0 && s.rate_hz < 800) st << "   haptics slow: " << static_cast<int>(s.rate_hz) << " Hz";
     status->setText(st.str());
     status->m_fontColor.set(0.92f, 0.92f, 0.92f);
     if (s.fault) status->m_fontColor.set(1.0f, 0.3f, 0.3f);
@@ -663,7 +732,7 @@ struct HapticApp::Impl {
     else {
       nf << "obstacles " << s.n_obstacles;
       if (*s.obstacle_link) nf << "   nearest: " << s.obstacle_link << " " << s.obstacle_h * 100 << " cm";
-      if (s.n_obstacles > 0 && !s.filter_on) nf << "   (CBF mode or [f] to use them)";
+      if (s.n_obstacles > 0 && !s.filter_on && !cfg.viewer) nf << "   (CBF mode or [f] to use them)";
     }
     info->setText(nf.str());
     info->m_fontColor.set(0.7f, 0.7f, 0.7f);
@@ -764,6 +833,13 @@ struct HapticApp::Impl {
       return;
     }
     Shared& sh = self->shared;
+    if (self->cfg.viewer) {  // no Touch: only the camera-obstacle display
+      if (key == GLFW_KEY_O) {
+        sh.obstacles_on = !sh.obstacles_on;
+        self->announce(std::string("camera obstacles (display): ") + (sh.obstacles_on ? "ON" : "OFF"));
+      }
+      return;
+    }
 
     // Anytime (even engaged): CBF parameters. They only change the filter's speed limit; the force
     // still goes through the slew limit, so it can't kick.
@@ -783,17 +859,27 @@ struct HapticApp::Impl {
     }
 
     // Only while released (switching mid-contact could step the force).
-    if (key != GLFW_KEY_C && key != GLFW_KEY_F && key != GLFW_KEY_H && key != GLFW_KEY_P && key != GLFW_KEY_O) return;
+    const bool preset = key >= GLFW_KEY_F1 && key <= GLFW_KEY_F4;
+    if (!preset && key != GLFW_KEY_C && key != GLFW_KEY_F && key != GLFW_KEY_H && key != GLFW_KEY_P &&
+        key != GLFW_KEY_O && key != GLFW_KEY_V)
+      return;
     if (self->engaged_now) {
       self->announce("release button 1 first");
       return;
     }
-    if (key == GLFW_KEY_C) {  // OFF -> IMPEDANCE -> CBF -> OFF
+    if (key == GLFW_KEY_C || key == GLFW_KEY_F || key == GLFW_KEY_H) sh.condition = 0;  // hand-made = custom
+    if (preset) {  // F1-F4 = study condition C1-C4
+      apply_condition(sh, self->cfg, key - GLFW_KEY_F1 + 1);
+      self->announce(condition_name(sh.condition));
+    } else if (key == GLFW_KEY_C) {  // OFF -> IMPEDANCE -> CBF -> OFF
       sh.mode = (sh.mode + 1) % 3;
       self->announce_mode();
     } else if (key == GLFW_KEY_P) {  // teleop walks the arm to its rest pose; button 1 cancels
       ++sh.park_requests;
       self->announce("parking the arm (press button 1 to cancel)");
+    } else if (key == GLFW_KEY_V) {
+      sh.transients_on = !sh.transients_on;
+      self->announce(std::string("contact click (vibration on impact): ") + (sh.transients_on ? "ON" : "OFF"));
     } else if (key == GLFW_KEY_O) {
       sh.obstacles_on = !sh.obstacles_on;
       self->announce(std::string("camera obstacles: ") + (sh.obstacles_on ? "ON" : "OFF"));
@@ -891,10 +977,12 @@ void HapticApp::run(const std::function<bool()>& keep_running) {
   m.shared.filter_always = m.cfg.filter_always;
   m.shared.tracking_on = m.cfg.tracking_enabled;
   m.shared.obstacles_on = m.cfg.obstacles_enabled;
+  m.shared.transients_on = m.cfg.transient_enabled;
   m.shared.cbf_gain = m.cfg.cbf_gain;
   m.shared.cbf_alpha = m.cfg.cbf_alpha;
   m.shared.max_joint_speed = m.cfg.max_joint_speed;
   m.shared.max_joint_accel = m.cfg.max_joint_accel;
+  apply_condition(m.shared, m.cfg, m.cfg.condition);  // condition:=N at launch
   if (!m.open_window()) {
     std::fprintf(stderr, "[touch] could not open the window (OpenGL/GLFW)\n");
     return;

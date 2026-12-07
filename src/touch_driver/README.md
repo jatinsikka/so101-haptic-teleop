@@ -20,10 +20,12 @@ Click the window once so it gets the keys. Every change pops up on screen and pr
 | key | does | when |
 |---|---|---|
 | button 1 | hold = engage (clutch / deadman) | |
+| `F1`–`F4` | study condition **C1–C4** in one press (mode, filter, band off, K/α from the config); shown in the top line, sent in `/touch/metrics`. `condition:=N` at launch | button released |
 | `c` | mode: **OFF → IMPEDANCE → CBF** (wall turns grey / red / blue) | button released |
 | `f` | CBF filter on the arm in **every** mode (the paper's user-study setup) | button released |
 | `h` | rubber band (tracking force) on/off | button released |
 | `o` | camera obstacles on/off (CBF barriers from `/perception/obstacles`) | button released |
+| `v` | contact click on/off (vibration on impact, below) | button released |
 | `p` | park: the real arm walks to its folded rest pose at 0.5 rad/s (button 1 cancels). Do it before Ctrl+C | button released |
 | `↑` / `↓` | K × / ÷ 1.25 (how fast the arm chases your hand), 1–30 /s | anytime |
 | `→` / `←` | α × / ÷ 1.25 (how fast it may approach the wall), 0.5–100 /s | anytime |
@@ -95,6 +97,11 @@ Worst case (8 obstacles × 3 links + 2 wall rules, all close) 150 µs per tick; 
 - **CBF force** (CBF): `D × speed removed`, + the same damping. Past the wall it feels like a D × K spring (≤ 400 N/m).
 - **Rubber band** (eq. 8, every mode, `h`): `Kp·(x_robot − x_hand)`, Kp = 15 N/m. Robot = the real arm if heard,
   else the commanded arm. You feel where the arm is and how far it lags.
+- **Contact click** (IMPEDANCE and CBF, `v`): when your hand hits the wall, or the arm gets stopped by an obstacle,
+  a short decaying vibration `amp · e^(−t/15 ms) · sin(2π·120 Hz·t)`, amp = 8 N/(m/s) × impact speed (≤ 1.2 N).
+  Real hard surfaces ring like this on impact; adding it makes the 400 N/m wall feel much harder than more
+  stiffness could (event-based haptics, Kuchenbecker, Fiene & Niemeyer 2006). It goes on after the slew limit
+  (which would smooth it away), starts at zero, dies in ~75 ms, and can't repeat within 0.15 s. `transient:` in the yaml.
 - **Reach:** a spring toward what the arm can actually reach. **Damping:** light, on a 30 Hz low-passed velocity.
 
 **5. Floor backstop** (not in the paper): in every mode the commanded tip never goes below the table
@@ -129,6 +136,7 @@ Worst case (8 obstacles × 3 links + 2 wall rules, all close) 150 µs per tick; 
 | deadman: button 1 held, fresh press only | force or motion with no hand on the stylus |
 | 0.5 s engage ramp | a kick on engage |
 | `safe_force`: NaN → fault, \|F\| clamp, slew limit | bugs, steps, buzz (also smooths live K/α changes) |
+| contact click: hard cap 1.5 N, starts at 0, dies in ~75 ms, 0.15 s lockout, total \|F\| still ≤ 2.5 N | a click turning into a sustained buzz |
 | hard caps compiled in: 2.5 N, 400 N/m, 4 N·s/m, 200 N/s; CBF D × K ≤ 400 N/m | a bad YAML value or key press |
 | floor backstop | driving the gripper into the table |
 | follower watchdog 0.1 s; fault latch until `/touch/clear_fault` | stale data, bad readings |
@@ -148,7 +156,7 @@ The Touch can't render stiffer than 400 N/m, so "harder" comes from the 2.5 N ca
 | `/perception/obstacles` | Float64MultiArray | input: [id, x, y, r, z_top] per obstacle (m, arm frame) |
 | `/follower/temperatures` | Float64MultiArray | input: 6 servo temperatures [C], shown in a column on the right of the window, with a summary line (green OK, orange ≥ 45, red ≥ 48, STOP at 55) |
 | `/touch/force` | Float64MultiArray | [fx, fy, fz] N sent to the Touch |
-| `/touch/metrics` | Float64MultiArray | [t, mode, engaged, cmd tip h, real tip h, \|F\|, K, α, filter on] per follower state; h = height above the wall (m) |
+| `/touch/metrics` | Float64MultiArray | [t, mode, engaged, cmd tip h, real tip h, \|F\|, K, α, filter on, condition 0–4, obstacle clearance] per follower state; h = height above the wall (m), clearance = commanded arm to the nearest obstacle incl. margin (m, −1 = none) |
 | `/touch/clear_fault` | std_srvs/Trigger | clear a latched fault (button released) |
 
 No geometry_msgs: Smart App Control blocked that DLL.

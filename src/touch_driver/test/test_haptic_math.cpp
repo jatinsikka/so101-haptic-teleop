@@ -305,6 +305,31 @@ static void test_braking_limiter() {
               old_past * 57.3, new_past * 57.3);
 }
 
+// Contact transient: starts at zero (no kick), scales with impact speed, stays under its caps, dies out,
+// and a second hit inside the lockout is ignored (no chaining into a buzz).
+static void test_transient() {
+  const Vec3 up{0, 0, 1};
+  const double gain = 8.0, cap = 1.2, f = 120.0, decay = 0.015, lockout = 0.15, dt = 0.001;
+  Transient tr;
+  CHECK(!transient_hit(tr, up, 0.0, gain, cap, lockout), "no hit without speed");
+  CHECK(!transient_hit(tr, up, std::nan(""), gain, cap, lockout), "NaN speed ignored");
+  CHECK(transient_hit(tr, up, 0.1, gain, cap, lockout), "0.1 m/s hit starts one");
+  CHECK(near(tr.amp, 0.8), "amp = gain x speed: %g", tr.amp);
+  double first = norm(transient_force(tr, f, decay, dt)), peak = 0, late = 0;
+  for (int i = 1; i < 200; ++i) {
+    const Vec3 F = transient_force(tr, f, decay, dt);
+    peak = std::max(peak, norm(F));
+    if (i * dt > 5 * decay) late = std::max(late, norm(F));
+    if (i == 50) CHECK(!transient_hit(tr, up, 1.0, gain, cap, lockout), "second hit inside the lockout ignored");
+  }
+  CHECK(first < 1e-9, "starts at zero: %g N", first);
+  CHECK(peak > 0.3 && peak <= 0.8 + 1e-9, "peak %g N", peak);
+  CHECK(late == 0.0, "gone after 5 decays: %g N", late);
+  CHECK(transient_hit(tr, up, 5.0, gain, cap, lockout) && near(tr.amp, cap), "fast hit capped: %g", tr.amp);
+  CHECK(transient_hit(tr = Transient{}, up, 5.0, gain, 9.0, lockout) && tr.amp <= kHardMaxTransient_N,
+        "hard cap %g", tr.amp);
+}
+
 int main() {
   test_workspace_map();
   test_twist();
@@ -318,6 +343,7 @@ int main() {
   test_cbf_qp_time();
   test_cbf_qp_skip();
   test_braking_limiter();
+  test_transient();
   std::printf(failures ? "%d FAILURE(S)\n" : "all haptic_math tests passed\n", failures);
   return failures ? 1 : 0;
 }

@@ -27,6 +27,7 @@ setup(
             "release = so101_teleop.tools:release",
             "tune = so101_teleop.tune:main",
             "servo_sweep = so101_teleop.servo_sweep:main",
+            "trial_logger = so101_teleop.trial_logger:main",
         ],
     },
 )

@@ -30,6 +30,10 @@ def generate_launch_description():
                               description="rad/s^2 braking limit on the arm target, below the servos' accel"),
         DeclareLaunchArgument("wall_mode", default_value="impedance",
                               description="start mode: off, impedance or cbf ([c] in the window cycles)"),
+        DeclareLaunchArgument("viewer", default_value="false",
+                              description="true = no Touch: window only, drawing the SO-101 leader arm"),
+        DeclareLaunchArgument("condition", default_value="0",
+                              description="start in study condition 1-4 (C1-C4, F1-F4 in the window), 0 = none"),
         Node(
             package="touch_driver",
             executable="touch_node",
@@ -42,7 +46,9 @@ def generate_launch_description():
                  "enable_force": ParameterValue(LaunchConfiguration("enable_force"), value_type=bool),
                  "max_joint_speed": ParameterValue(LaunchConfiguration("max_joint_speed"), value_type=float),
                  "max_joint_accel": ParameterValue(LaunchConfiguration("max_joint_accel"), value_type=float),
-                 "wall.mode": LaunchConfiguration("wall_mode")},
+                 "wall.mode": LaunchConfiguration("wall_mode"),
+                 "study.condition": ParameterValue(LaunchConfiguration("condition"), value_type=int),
+                 "viewer": ParameterValue(LaunchConfiguration("viewer"), value_type=bool)},
             ],
         ),
     ])

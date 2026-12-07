@@ -5,7 +5,8 @@
 //                              (Float64MultiArray: Smart App Control blocks geometry_msgs' DLL)
 //        /touch/metrics        per follower state (50 Hz), for wall_metrics.py:
 //                              [t s, mode 0 OFF/1 IMPEDANCE/2 CBF, engaged 0/1, cmd tip h m, real tip h m,
-//                               |F| N, K 1/s, alpha 1/s, CBF filter on 0/1]
+//                               |F| N, K 1/s, alpha 1/s, CBF filter on 0/1, study condition 0-4,
+//                               obstacle clearance m (commanded arm, margin included, -1 = none)]
 //                              h = height of the tool tip above the wall (< 0 = inside)
 //   sub  /follower/joint_states
 //        /perception/obstacles   [id, x, y, r, z_top] per obstacle (so101_perception): extra CBF barriers
@@ -46,11 +47,23 @@ class TouchRos : public rclcpp::Node {
     if (urdf.empty() || !touch::planar_from_urdf(urdf, arm_, err)) throw std::runtime_error("SO-101 kinematics: " + err);
     if (!touch::robot_from_urdf(urdf, model_, err)) throw std::runtime_error("SO-101 model: " + err);
 
-    pub_q_ = create_publisher<sensor_msgs::msg::JointState>("/leader/joint_states", 10);
-    pub_engaged_ = create_publisher<std_msgs::msg::Bool>("/leader/engaged", 10);
-    pub_park_ = create_publisher<std_msgs::msg::Empty>("/leader/park", 10);
-    pub_force_ = create_publisher<std_msgs::msg::Float64MultiArray>("/touch/force", 10);
-    pub_metrics_ = create_publisher<std_msgs::msg::Float64MultiArray>("/touch/metrics", 100);
+    if (cfg_.viewer) {  // window only: draw another leader, publish nothing the arm listens to
+      const std::string src = declare_parameter<std::string>("viewer_source", "/leader_arm/joint_states");
+      sub_leader_ = create_subscription<sensor_msgs::msg::JointState>(
+          src, rclcpp::SensorDataQoS(), [this](sensor_msgs::msg::JointState::ConstSharedPtr m) {
+            Arm5 q{};
+            if (!joints_from(*m, q)) return;
+            std::lock_guard<std::mutex> lk(shared_.from_ros_mtx);
+            shared_.from_ros.q_leader = q;
+            shared_.from_ros.leader_stamp = touch::Clock::now();
+          });
+    } else {
+      pub_q_ = create_publisher<sensor_msgs::msg::JointState>("/leader/joint_states", 10);
+      pub_engaged_ = create_publisher<std_msgs::msg::Bool>("/leader/engaged", 10);
+      pub_park_ = create_publisher<std_msgs::msg::Empty>("/leader/park", 10);
+      pub_force_ = create_publisher<std_msgs::msg::Float64MultiArray>("/touch/force", 10);
+      pub_metrics_ = create_publisher<std_msgs::msg::Float64MultiArray>("/touch/metrics", 100);
+    }
     sub_follower_ = create_subscription<sensor_msgs::msg::JointState>(
         "/follower/joint_states", rclcpp::SensorDataQoS(),
         [this](sensor_msgs::msg::JointState::ConstSharedPtr m) { on_follower(*m); });
@@ -70,7 +83,7 @@ class TouchRos : public rclcpp::Node {
           res->success = true;
           res->message = "clear requested (takes effect while button 1 is released)";
         });
-    timer_pub_ = create_wall_timer(10ms, [this] { publish(); });
+    if (!cfg_.viewer) timer_pub_ = create_wall_timer(10ms, [this] { publish(); });
     timer_log_ = create_wall_timer(2s, [this] { log_status(); });
     // live: ros2 param set /touch_driver max_joint_speed 3.0  (or the tune window)
     param_cb_ = add_on_set_parameters_callback([this](const std::vector<rclcpp::Parameter>& ps) {
@@ -114,7 +127,8 @@ class TouchRos : public rclcpp::Node {
   void load_config() {
     using namespace touch;
     Config& c = cfg_;
-    c.enable_force = declare_parameter("enable_force", false);
+    c.viewer = declare_parameter("viewer", false);
+    c.enable_force = declare_parameter("enable_force", false) && !c.viewer;
     c.map.scale = num("map.scale", c.map.scale, 0.25, 5.0);
     const auto sg = list("map.axis_signs", {c.map.sign[0], c.map.sign[1], c.map.sign[2]});
     for (int i = 0; i < 3; ++i) {
@@ -147,11 +161,18 @@ class TouchRos : public rclcpp::Node {
     else if (mode == "cbf") c.mode = FixtureMode::kCbf;
     else throw std::runtime_error("wall.mode must be 'off', 'impedance' or 'cbf'");
     c.filter_always = declare_parameter("wall.filter_always", c.filter_always);
+    c.condition = static_cast<int>(std::min<int64_t>(std::max<int64_t>(declare_parameter("study.condition", 0), 0), 4));
     c.floor_below = num("wall.floor_below", c.floor_below, 0.0, 0.05);
     c.cbf_gain = num("wall.cbf_gain", c.cbf_gain, 1.0, 30.0);       // same range as the live keys
     c.cbf_alpha = num("wall.cbf_alpha", c.cbf_alpha, 0.5, 100.0);   // alpha * dt <= 1 keeps the guarantee
     c.cbf_damping = num("wall.cbf_damping", c.cbf_damping, 0.0, kHardMaxStiffness_N_per_m);  // D x K capped live
 
+    c.transient_enabled = declare_parameter("transient.enabled", c.transient_enabled);
+    c.transient_gain = num("transient.gain", c.transient_gain, 0.0, 30.0);
+    c.transient_max_N = num("transient.max_N", c.transient_max_N, 0.0, touch::kHardMaxTransient_N);
+    c.transient_freq_hz = num("transient.freq_hz", c.transient_freq_hz, 20.0, 300.0);
+    c.transient_decay_ms = num("transient.decay_ms", c.transient_decay_ms, 2.0, 60.0);
+    c.transient_lockout_s = num("transient.lockout_s", c.transient_lockout_s, 0.05, 2.0);
     c.tracking_enabled = declare_parameter("tracking.enabled", c.tracking_enabled);
     c.tracking_stiffness = num("tracking.stiffness", c.tracking_stiffness, 0.0, kHardMaxStiffness_N_per_m);
     c.obstacles_enabled = declare_parameter("obstacles.enabled", c.obstacles_enabled);
@@ -208,7 +229,20 @@ class TouchRos : public rclcpp::Node {
       shared_.from_ros.stamp = touch::Clock::now();
       shared_.from_ros.have_follower = true;
     }
-    publish_metrics(q);
+    if (!cfg_.viewer) publish_metrics(q);
+  }
+
+  // The 5 arm joints from a JointState, by name. false if any is missing.
+  static bool joints_from(const sensor_msgs::msg::JointState& m, Arm5& q) {
+    int found = 0;
+    for (int i = 0; i < 5; ++i)
+      for (size_t k = 0; k < m.name.size() && k < m.position.size(); ++k)
+        if (m.name[k] == kJoints[i] && std::isfinite(m.position[k])) {
+          q[i] = m.position[k];
+          ++found;
+          break;
+        }
+    return found == 5;
   }
 
   // Tip heights above the wall: commanded (ghost) and real (FK of the follower's joints).
@@ -218,7 +252,7 @@ class TouchRos : public rclcpp::Node {
     std_msgs::msg::Float64MultiArray m;
     m.data = {now().seconds(), static_cast<double>(s.mode), s.engaged ? 1.0 : 0.0, height(s.p_tool),
               height(touch::forward(arm_, q_real).T), touch::norm(s.force), s.cbf_gain, s.cbf_alpha,
-              s.filter_on ? 1.0 : 0.0};
+              s.filter_on ? 1.0 : 0.0, static_cast<double>(shared_.condition.load()), s.obstacle_h};
     pub_metrics_->publish(m);
   }
 
@@ -255,6 +289,7 @@ class TouchRos : public rclcpp::Node {
   }
 
   void log_status() {
+    if (cfg_.viewer) return;  // nothing to report without the Touch
     const touch::HapticState s = snapshot();
     if (s.ticks == 0) {
       RCLCPP_WARN(get_logger(), "haptic loop not running yet");
@@ -278,6 +313,7 @@ class TouchRos : public rclcpp::Node {
   rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr pub_park_;
   int park_sent_ = 0;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_force_, pub_metrics_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr sub_leader_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr sub_follower_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr sub_obstacles_, sub_temps_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_clear_;
@@ -295,8 +331,8 @@ int main(int argc, char** argv) {
   try {
     auto node = std::make_shared<TouchRos>(shared);
     touch::HapticApp app(shared, node->config(), node->arm(), node->model());
-    std::string info;
-    if (!app.open(info)) {
+    std::string info = "viewer mode: no Touch, window only";
+    if (!node->config().viewer && !app.open(info)) {
       RCLCPP_FATAL(node->get_logger(), "%s", info.c_str());
       code = 1;
     } else {

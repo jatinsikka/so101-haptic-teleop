@@ -12,10 +12,16 @@ To stop: fold the leader back to rest (the follower follows), then Ctrl+C.
 Same servo profiles and overrides as touch_teleop (so101_teleop/profiles.py), except accel defaults to 254:
 the leader's target is a stream of small steps, and a servo ramp brakes and restarts on every one (jerky).
 smooth_hz:=8 low-passes the leader's target (2 stages, ~40 ms lag). Lower = smoother, laggier.
+The CHAI3D window opens too (no Touch needed): ghost = the leader in your hand, solid = the real arm.
+gui:=false = no window.
 """
 
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -28,11 +34,17 @@ def nodes(context):
     p = pick(get)
     if not get("accel"):
         p["accel"] = 254  # no servo ramp: the smoothing below does it
+        p["accels"] = [-1] * 6  # per-joint accels too (the stable profile's elbow/wrist 100 would ramp)
     print(f"[leader_teleop] profile {p['name']} | leader {get('leader_port')} -> follower {get('port')} | servo P {p['p_gain']} "
           f"D {p['d_gain']} accel {p['accel']} | smooth {get('smooth_hz')} Hz | {p['teleop_speed']} rad/s | "
           f"CBF {get('cbf')} | "
           f"{'MOVES' if move else 'read-only'}")
-    return [
+    gui = []
+    if get("gui") == "true":  # the CHAI3D window, without the Touch: ghost = leader arm, solid = real arm
+        touch = Path(get_package_share_directory("touch_driver")) / "launch" / "touch.launch.py"
+        gui = [IncludeLaunchDescription(PythonLaunchDescriptionSource(str(touch)), launch_arguments={
+            "viewer": "true", "wall_mode": "cbf" if get("cbf") == "true" else "off"}.items())]
+    return gui + [
         Node(package="so101_teleop", executable="so101_driver", name="driver", namespace="follower",
              output="screen",
              parameters=[{"port": get("port"), "can_move": move, "hold_on_start": move, "release_on_exit": False,
@@ -57,6 +69,7 @@ def generate_launch_description():
         DeclareLaunchArgument("move", default_value="false", description="true = the follower may move"),
         DeclareLaunchArgument("profile", default_value="stable", description="stable | normal | fast"),
         DeclareLaunchArgument("fast", default_value="false", description="true = reactive profile"),
+        DeclareLaunchArgument("gui", default_value="true", description="CHAI3D window (no Touch needed)"),
         DeclareLaunchArgument("smooth_hz", default_value="8.0", description="leader target low-pass [Hz], 0 = off"),
         DeclareLaunchArgument("cbf", default_value="true", description="joint-space CBF: wall + obstacles"),
         DeclareLaunchArgument("cbf_alpha", default_value="3.33", description="how fast it may approach a barrier [1/s]"),

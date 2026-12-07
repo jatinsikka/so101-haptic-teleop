@@ -36,8 +36,23 @@ inline const char* mode_name(FixtureMode m) {
   }
 }
 
+// Study conditions (paper C1-C4). F1-F4 in the window set one in a single press; any manual [c]/[f]/[h]
+// change makes it "custom" (0). The rubber band is off in all four so only the fixture differs.
+// C4 = C3 on the arm; its grip feedback comes from the Hapkit side.
+inline const char* condition_name(int c) {
+  switch (c) {
+    case 1: return "C1 unassisted";
+    case 2: return "C2 boundary, no force";
+    case 3: return "C3 boundary + force";
+    case 4: return "C4 full system (+ grip feedback)";
+    default: return "custom";
+  }
+}
+
 struct Config {
-  bool enable_force = false;   // false = only zero force is ever sent
+  bool viewer = false;         // no Touch: just the window, showing another leader (the SO-101 leader arm)
+  bool enable_force = false;
+  int condition = 0;           // start in this study condition (1-4), 0 = use the settings below   // false = only zero force is ever sent
   WorkspaceMap map;            // scale + axis signs (anchors set at runtime). The hand drives the wrist point
   double max_joint_speed = 2.0;  // rad/s, rate limit on the arm target
   double max_joint_accel = 12.0; // rad/s^2, keep below the servos' accel (100 = ~15 rad/s^2) so they never overshoot
@@ -58,6 +73,15 @@ struct Config {
   double cbf_gain = 10.0;      // K [1/s]: the arm chases the hand at u = K x gap (eq. 7). Up/Down live
   double cbf_alpha = 3.33;     // alpha [1/s]: approach at most alpha x height (eq. 14). Left/Right live
   double cbf_damping = 40.0;   // D [N s/m at the stylus]: CBF force = D x speed removed (eq. 23)
+
+  // ---- contact transient: a short decaying vibration when the hand hits a barrier (harder-feeling walls).
+  // IMPEDANCE and CBF only (never in OFF, so C1/C2 stay force-free). [v] toggles
+  bool transient_enabled = true;
+  double transient_gain = 8.0;        // N per m/s of impact speed at the stylus
+  double transient_max_N = 1.2;       // amplitude cap (hard cap 1.5 N)
+  double transient_freq_hz = 120.0;   // ring frequency
+  double transient_decay_ms = 15.0;   // e-folding time: gone after ~75 ms
+  double transient_lockout_s = 0.15;  // no new hit within this time (no chaining into a buzz)
 
   // ---- other forces
   bool tracking_enabled = true;      // [h]: eq. 8 "rubber band" from the hand to the robot
@@ -98,6 +122,8 @@ struct FromRos {
   Clock::time_point obstacles_stamp{};  // last /perception/obstacles
   std::array<double, 6> temps{};        // servo temperatures [C], JOINTS order (6 = gripper)
   Clock::time_point temps_stamp{};
+  Arm5 q_leader{};                      // viewer mode: the leader arm's joints (drawn as the ghost)
+  Clock::time_point leader_stamp{};
 };
 
 // haptic -> ROS + graphics (one tick's snapshot)
@@ -143,6 +169,21 @@ struct Shared {
   std::atomic<bool> obstacles_on{true};    // [o]
   std::atomic<double> max_joint_speed{2.0};  // rad/s   live: ros2 param set / the tune window
   std::atomic<double> max_joint_accel{12.0}; // rad/s^2 live: same
+  std::atomic<int> condition{0};             // F1-F4 = C1-C4, 0 = custom
+  std::atomic<bool> transients_on{true};     // [v]
 };
+
+// Set mode, filter, rubber band and K/alpha for study condition c (1-4). K/alpha go back to the config
+// values so every participant gets the same fixture.
+inline void apply_condition(Shared& sh, const Config& cfg, int c) {
+  if (c < 1 || c > 4) return;
+  sh.mode = static_cast<int>(c >= 3 ? FixtureMode::kCbf : FixtureMode::kOff);
+  sh.filter_always = (c == 2);
+  sh.tracking_on = false;
+  sh.obstacles_on = true;
+  sh.cbf_gain = cfg.cbf_gain;
+  sh.cbf_alpha = cfg.cbf_alpha;
+  sh.condition = c;
+}
 
 }  // namespace touch

@@ -60,7 +60,8 @@ def nodes(context):
                                  launch_arguments={"enable_force": get("enable_force"),
                                                    "max_joint_speed": p["max_joint_speed"],
                                                    "max_joint_accel": p["max_joint_accel"],
-                                                   "wall_mode": get("wall_mode")}.items()),
+                                                   "wall_mode": get("wall_mode"),
+                                                   "condition": get("condition")}.items()),
     ]
 
 
@@ -69,6 +70,7 @@ def generate_launch_description():
         DeclareLaunchArgument("port", default_value="COM3"),
         DeclareLaunchArgument("move", default_value="false", description="true = the arm may move"),
         DeclareLaunchArgument("enable_force", default_value="false"),
+        DeclareLaunchArgument("condition", default_value="0", description="start in study condition 1-4 (C1-C4)"),
         DeclareLaunchArgument("profile", default_value="stable", description="stable | normal | fast"),
         DeclareLaunchArgument("fast", default_value="false", description="true = reactive profile (overshoots)"),
         DeclareLaunchArgument("wall_mode", default_value="impedance", description="start mode: off, impedance or cbf ([c] cycles)"),

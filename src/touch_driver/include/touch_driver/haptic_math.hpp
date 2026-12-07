@@ -22,6 +22,7 @@ constexpr double kHardMaxForce_N = 2.5;               // short presses only (0.8
 constexpr double kHardMaxStiffness_N_per_m = 400;  // the Touch max: stiffer goes unstable
 constexpr double kHardMaxDamping_Ns_per_m = 4.0;
 constexpr double kHardMaxSlew_N_per_s = 200.0;  // 0 -> 2.5 N in 12 ms: a crisp contact onset
+constexpr double kHardMaxTransient_N = 1.5;     // contact "click" amplitude: short and decaying, never sustained
 
 // ---- vectors
 inline double clamp(double x, double lo, double hi) { return std::min(std::max(x, lo), hi); }
@@ -293,6 +294,37 @@ inline bool safe_force(const Vec3& desired, const Vec3& prev, double max_N, doub
   const double om = norm(out);
   if (om > mx) out = mul(mx / om, out);
   return true;
+}
+
+// ---- contact transient (event-based haptics, Kuchenbecker, Fiene & Niemeyer 2006)
+// A real hard surface rings for a few ms when you hit it. Playing that decaying sinusoid at impact, on top of
+// the 400 N/m spring, makes the wall feel much harder than more stiffness could (the Touch can't go stiffer).
+//   F(t) = amp * exp(-t/decay) * sin(2 pi f t) * dir,   amp = gain * impact speed (capped)
+// It starts at 0 (sin), is gone after ~5 decays, and a lockout stops hits from chaining into a buzz.
+// It goes on AFTER the slew limit (which would smooth it away), with its own hard cap.
+struct Transient {
+  Vec3 dir{};      // touch frame, unit: out of the barrier
+  double amp = 0;  // N at t = 0
+  double t = 1e9;  // s since the hit
+};
+
+// Start a transient if speed_in (m/s into the barrier, at the stylus) is real and the last one is over.
+inline bool transient_hit(Transient& tr, const Vec3& dir, double speed_in, double gain, double max_N,
+                          double lockout_s) {
+  if (!(speed_in > 0.005) || !finite(dir) || norm(dir) < 1e-9 || tr.t < lockout_s) return false;
+  tr.dir = mul(1.0 / norm(dir), dir);
+  tr.amp = std::min({gain * speed_in, max_N, kHardMaxTransient_N});
+  tr.t = 0.0;
+  return true;
+}
+
+// Advance by dt and return this tick's force (zero once it has died out).
+inline Vec3 transient_force(Transient& tr, double freq_hz, double decay_s, double dt) {
+  const double tau = std::max(decay_s, 1e-3);
+  const double t = tr.t;
+  tr.t += clamp(dt, 0.0, 0.002);
+  if (t > 5 * tau) return {0, 0, 0};
+  return mul(tr.amp * std::exp(-t / tau) * std::sin(2 * 3.14159265358979 * freq_hz * t), tr.dir);
 }
 
 // 1st-order low-pass: y += alpha * (x - y), alpha = dt / (dt + 1/(2*pi*fc))

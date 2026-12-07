@@ -37,6 +37,15 @@ touch_driver:
       cbf_alpha: 3.33        # alpha [1/s]. Left/Right live, [1]-[5] = K/alpha 0.5/1/2/3/5. 3.33 -> K/alpha 3
       cbf_damping: 40.0      # D [N s/m at the stylus]. Past the wall: feels like D x K (kept <= 400 N/m)
 
+    transient:               # contact "click": a short decaying vibration when the hand hits a barrier, so the
+                             # 400 N/m wall feels harder (event-based haptics, Kuchenbecker et al. 2006). [v] toggles
+      enabled: true          # IMPEDANCE and CBF only, never OFF (C1/C2 stay force-free)
+      gain: 8.0              # N per m/s of impact speed at the stylus: 0.1 m/s -> 0.8 N
+      max_N: 1.2             # amplitude cap (hard cap 1.5)
+      freq_hz: 120.0         # ring frequency. Higher = sharper tick, lower = duller thud
+      decay_ms: 15.0         # gone after ~75 ms. Longer = more metal, shorter = more wood
+      lockout_s: 0.15        # no second click within this time
+
     tracking:                # eq. 8 "rubber band": hand -> robot (real arm if heard, else the command). [h]
       enabled: true
       stiffness: 15.0        # N/m at the stylus (the paper's Kp)

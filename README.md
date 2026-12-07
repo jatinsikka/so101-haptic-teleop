@@ -57,8 +57,10 @@ ros2 run so101_teleop release COM3                                     # torque 
 `so101_teleop/cbf.py`): the wall, camera obstacles (gripper *and* forearm) and joint limits. No forces: the
 leader can't push back, so this is the "safety filter without haptics" condition. `cbf:=false` turns it off.
 The follower takes over once the leader matches its pose within 0.3 rad on every joint: start with both folded.
+The CHAI3D window opens in viewer mode (no Touch needed): ghost = the leader in your hand, solid = the real arm, so you
+see the two drift apart when the CBF holds the arm back. `gui:=false` = no window.
 
-Keys in the window: `c` mode, `f` filter always, `h` rubber band, `o` camera obstacles, `p` park the arm (before Ctrl+C), `↑↓` K, `←→` α, `1`–`5` K/α, `q` quit
+Keys in the window: `F1`–`F4` study condition C1–C4, `c` mode, `f` filter always, `h` rubber band, `o` camera obstacles, `v` contact click, `p` park the arm (before Ctrl+C), `↑↓` K, `←→` α, `1`–`5` K/α, `q` quit
 ([full list](src/touch_driver/README.md#run)).
 On Ctrl+C the follower keeps holding its pose. Servo gains stay in the servos until the next launch or power-off.
 
