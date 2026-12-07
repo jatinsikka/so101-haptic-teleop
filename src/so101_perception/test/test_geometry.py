@@ -3,9 +3,10 @@
 import math
 from pathlib import Path
 
+import cv2
 import numpy as np
 
-from so101_perception.geometry import (ArmModel, Blob, Tracker, crop, depth_to_points, find_blobs, pack,
+from so101_perception.geometry import (ArmModel, Blob, PointGrid, Tracker, crop, depth_to_points, find_blobs, pack,
                                        to_base)
 
 URDF = Path(__file__).resolve().parents[2] / "so101_description" / "urdf" / "so101.urdf"
@@ -180,3 +181,95 @@ def test_no_new_obstacle_on_the_arm():
     arm_segs = [(np.array([0.2, 0.0, 0.0]), np.array([0.2, 0.0, 0.2]), 0.05)]
     tr.update([Blob(0.2, 0.0, 0.02, 0.1)], 0.0, arm_segs)  # an arm leftover
     assert tr.obstacles() == []
+
+
+def test_tracker_follows_motion_and_predicts():
+    """A still object stays put despite jitter; a sliding one is followed fast and predicted ahead."""
+    no_arm = [(np.array([-1.0, -1.0, 0.0]), np.array([-1.0, -1.0, 0.01]), 0.01)]
+    tr = Tracker(confirm=2, alpha_move=0.8)
+    rng = np.random.default_rng(0)
+    for i in range(30):  # still, 2 mm jitter
+        tr.update([Blob(0.25 + rng.normal(0, 0.002), 0.1, 0.03, 0.06)], i / 30, no_arm)
+    o = tr.obstacles()[0]
+    assert abs(o.x - 0.25) < 0.003
+    assert tr.predicted(0.1)[0].x == o.x  # still: no prediction from noise
+
+    x = 0.25
+    for i in range(30, 45):  # slides +y at 0.2 m/s
+        y = 0.1 + 0.2 * (i - 30) / 30
+        tr.update([Blob(x, y, 0.03, 0.06)], i / 30, no_arm)
+    o = tr.obstacles()[0]
+    assert y - o.y < 0.01                 # follows within 1 cm (0.3 alpha alone lags ~1.6 cm)
+    p = tr.predicted(0.1)[0]
+    assert abs(p.y - (y + 0.02)) < 0.008  # 0.1 s ahead at 0.2 m/s = +2 cm
+    assert abs(p.x - x) < 0.003
+
+    tr.update([], 46 / 30, no_arm)        # not seen this frame: no prediction
+    assert tr.predicted(0.1)[0].y == tr.obstacles()[0].y
+
+
+def test_point_grid_matches_slow_path():
+    rng = np.random.default_rng(2)
+    T = np.eye(4)
+    T[:3, :3] = cv2.Rodrigues(np.array([2.4, 0.1, 0.05]))[0]  # looking down at the table
+    T[:3, 3] = [0.5, 0.0, 0.6]
+    depth = rng.uniform(0.4, 0.9, (48, 64))
+    depth[rng.random(depth.shape) < 0.1] = 0  # holes
+    fx, fy, cx, cy, s = 40.0, 40.0, 32.0, 24.0, 2
+    ranges = ((-0.15, 0.5), (-0.4, 0.4), (0.015, 0.3))
+    slow = crop(to_base(depth_to_points(depth, fx, fy, cx, cy, s), T), *ranges)
+    fast = PointGrid(depth.shape, fx, fy, cx, cy, s, T).points(depth[::s, ::s], *ranges)
+    assert len(slow) > 20 and fast.shape == slow.shape
+    assert np.abs(fast - slow).max() < 1e-4  # float32 rays
+
+
+def test_tray_rim_is_not_an_obstacle():
+    """A 4 cm tall, 1 cm wide rim touching a 12 cm can and a 7 cm cup: two blobs (can, cup), no rim."""
+    rng = np.random.default_rng(3)
+    pts = []
+    for x in np.arange(0.10, 0.40, 0.003):  # rim along y = 0.20 and y = -0.20, and x = 0.40
+        for y in (0.20, -0.20):
+            pts.append((x, y + rng.uniform(-0.004, 0.004), 0.04))
+    for y in np.arange(-0.20, 0.20, 0.003):
+        pts.append((0.40 + rng.uniform(-0.004, 0.004), y, 0.04))
+
+    def disc(cx, cy, r, h):
+        for _ in range(600):
+            a, d = rng.uniform(0, 2 * np.pi), r * np.sqrt(rng.uniform())
+            pts.append((cx + d * np.cos(a), cy + d * np.sin(a), rng.uniform(0.02, h)))
+
+    disc(0.25, 0.165, 0.035, 0.12)   # can, touching the rim
+    disc(0.36, -0.05, 0.035, 0.07)   # cup, touching the far rim
+    blobs = find_blobs(np.array(pts), (-0.15, 0.5), (-0.4, 0.4))
+    assert len(blobs) == 2
+    for b in blobs:
+        assert b.r < 0.06  # no rim glued on
+
+    # a solid low block (3 cm tall, 6 cm wide) is still an obstacle
+    pts = []
+    disc(0.2, 0.0, 0.03, 0.03)
+    assert len(find_blobs(np.array(pts), (-0.15, 0.5), (-0.4, 0.4))) == 1
+
+
+def test_oversized_obstacle_does_not_freeze_itself():
+    """A blob that came out too big (r 11 cm) next to the arm still shrinks once the real one is seen."""
+    arm_segs = [(np.array([0.10, 0.0, 0.0]), np.array([0.10, 0.0, 0.25]), 0.05)]  # arm 15 cm from the can
+    tr = Tracker(confirm=1)
+    tr.update([Blob(0.25, 0.0, 0.11, 0.14)], 0.0, arm_segs)
+    for i in range(1, 30):
+        tr.update([Blob(0.25, 0.0, 0.04, 0.14)], i / 30, arm_segs)
+    o = tr.obstacles()[0]
+    assert not o.held and o.r < 0.045
+
+
+def test_fill_holes_does_not_bridge():
+    from so101_perception.geometry import fill_holes
+    occ = np.zeros((12, 12), np.uint8)
+    occ[2:7, 2:7] = 1
+    occ[4, 4] = 0           # hole inside the first object
+    occ[2:7, 8:11] = 1      # second object, one empty column away
+    out = fill_holes(occ)
+    assert out[4, 4] == 1   # hole filled
+    assert out[3:6, 7].sum() == 0  # gap stays open
+    n, _ = cv2.connectedComponents(out, connectivity=8)
+    assert n - 1 == 2

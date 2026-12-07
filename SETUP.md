@@ -3,6 +3,8 @@
 Everything needed to run this repo on a fresh Windows 10/11 x64 PC, in order.
 **After each step, run `.\check_setup.ps1`.** It prints `[ OK ]` or `[FAIL] -> which step to redo`.
 
+**Already set up?** Just update: `. .\ros2_env.ps1 ; git pull ; colcon build --merge-install --cmake-args -DCMAKE_BUILD_TYPE=Release`, then follow [Demo day](README.md#demo-day).
+
 > **For a Claude agent setting this up:**
 > - Do the steps in order and verify each one with `check_setup.ps1` before moving on.
 > - Steps 1 and 5 need the owner: a security setting and vendor downloads that may need a login.
@@ -112,7 +114,10 @@ Ignore the colcon `output_style` traceback and the "Cannot create a symlink" war
    shows up in `check_setup.ps1`, install WCH's CH343SER driver.
 2. **Find the arm's port:** `ros2 run so101_teleop find_ports`. The follower is the ~12 V port. Pass it as `port:=COMx`.
 3. **Read-only first:** `ros2 launch so101_teleop touch_teleop.launch.py port:=COMx`. The window opens and the orange arm matches the real one.
-4. **Then (owner only):** `... move:=true enable_force:=true` (see [README](README.md#run) and the [demo](README.md#demo)).
+4. **Hapkit:** plug it in by USB. It already runs James's firmware (`m4.1`); the bridge prints it at launch.
+   No firmware line (`no firmware line from the Hapkit`)? Flash `poc/hapkit_gripper/hapkit_gripper.ino` with the
+   Arduino IDE. Its port is the one `find_ports` can't identify: pass it as `hapkit_port:=COMy`.
+5. **Then (owner only):** `... move:=true enable_force:=true obstacles:=static` (see [Demo day](README.md#demo-day)).
 
 ## Troubleshooting
 

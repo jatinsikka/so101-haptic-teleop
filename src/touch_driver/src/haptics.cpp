@@ -38,6 +38,7 @@ struct Reading {
   Vec3 p{}, v{};        // position, velocity
   Vec3 axis{}, side{};  // stylus axis, a vector perpendicular to it (for twist)
   bool button1 = false;
+  bool button2 = false;  // gripper stand-in
   bool ok = true;       // all finite
 };
 
@@ -139,6 +140,7 @@ struct HapticApp::Impl {
     double ramp = 0;
     WorkspaceMap map;          // anchors set on engage
     double pitch0 = 0, phi0 = 0, roll0 = 0;
+    double phi_cmd = 0;        // tool pitch the arm gets: the stylus tilt, through the barriers (CBF on)
     Vec3 side0{1, 0, 0};
     double twist = 0, twist_prev = 0;
     Arm5 q_target{};           // rate-limited (what the arm is told)
@@ -158,6 +160,8 @@ struct HapticApp::Impl {
     double f_wall = 0, f_cbf = 0, f_track = 0;  // force components [N], for the window
     Vec3 F_prev{};
     Transient transient;       // contact "click" when the hand hits a barrier
+    double gripper = 1e9;      // gripper command [rad], ramps toward open/closed (1e9 = not set yet)
+    bool grip_closed = true, button2_prev = false;  // first press opens
     double prev_hand_depth = 0, prev_obstacle_h = -1;
     double rate_hz = 0;
     std::uint64_t ticks = 0;
@@ -242,6 +246,7 @@ struct HapticApp::Impl {
       read_ros(now, r.button1);             // 2
       deadman(r);                           // 3
       update_target(r, dt);                 // 4
+      update_gripper(r, dt);
       const Vec3 F = compute_force(r, dt);  // 5
       const Vec3 F_out = output(F, dt);     // 6
       publish_state(F_out, r);              // 7
@@ -275,6 +280,7 @@ struct HapticApp::Impl {
     r.axis = vv(cols[cfg.stylus_axis % 3]);
     r.side = vv(cols[(cfg.stylus_axis + 1) % 3]);
     r.button1 = (buttons & 0x1) != 0;
+    r.button2 = (buttons & 0x2) != 0;
     r.ok = finite(r.p) && finite(r.v) && finite(r.axis) && finite(r.side);
     if (!r.ok) latch(Fault::kBadReading);
     return r;
@@ -316,6 +322,7 @@ struct HapticApp::Impl {
       L.map.arm_anchor = ap.W;  // the hand drives the wrist point
       L.pitch0 = stylus_pitch(r.axis);
       L.phi0 = ap.phi;
+      L.phi_cmd = ap.phi;
       L.roll0 = L.q_target[4];
       L.side0 = r.side;
       L.twist = L.twist_prev = 0.0;
@@ -341,10 +348,15 @@ struct HapticApp::Impl {
     const double tw = twist_about(r.axis, L.side0, r.side);
     L.twist += wrap_angle(tw - L.twist_prev);  // unwrap
     L.twist_prev = tw;
-    const double phi = L.phi0 + cfg.pitch_gain * (stylus_pitch(r.axis) - L.pitch0);
+    const double phi_des = L.phi0 + cfg.pitch_gain * (stylus_pitch(r.axis) - L.pitch0);
     const double roll = L.roll0 + cfg.roll_gain * L.twist;
 
     const FixtureMode mode = static_cast<FixtureMode>(shared.mode.load());
+    L.filter_on = mode == FixtureMode::kCbf || shared.filter_always;
+    // The filter below steers the wrist point; tilting swings the gripper about it, so the tilt goes
+    // through the barriers too (roll can't: the gripper is a cylinder about its own axis).
+    L.phi_cmd = L.filter_on ? safe_tilt(phi_des, roll) : phi_des;
+    const double phi = L.phi_cmd;
     const Vec3& n = cfg.wall.normal;
     const ArmPose now = forward(arm, L.q_target);
     const Vec3 to_tip = sub(now.T, now.W);  // we steer the wrist point; the wall acts on the TIP
@@ -356,7 +368,6 @@ struct HapticApp::Impl {
     // b. CBF safety filter: in CBF mode, or in every mode with [f]. Barriers on the commanded arm
     //    (arm_barriers.hpp): the wall on the gripper body + elbow (eq. 16), each camera obstacle on the
     //    gripper, forearm and upper arm. u* = the closest command that obeys all of them (QP, eq. 22).
-    L.filter_on = mode == FixtureMode::kCbf || shared.filter_always;
     const ArmMotion am = arm_motion(arm, inverse(arm, L.p_cmd, phi, roll, L.q_target).q);
     const ArmGeometry geom{cfg.gripper_radius, cfg.forearm_radius, cfg.upper_arm_radius, cfg.obstacle_margin,
                            cfg.whole_arm};
@@ -400,6 +411,55 @@ struct HapticApp::Impl {
     const ArmPose ap = forward(arm, L.q_target);
     L.p_reached = ap.W;
     L.p_tool = ap.T;
+  }
+
+  // Gripper distances the tool pitch can change (wrist fixed): vs the wall and vs each obstacle. Raw, so < 0
+  // inside a margin (arm_barriers clamps those to 0).
+  int tilt_h(double phi, double roll, double* h) const {
+    const ArmPose a = forward(arm, inverse(arm, L.p_cmd, phi, roll, L.q_target).q);
+    int m = 0;
+    h[m++] = cfg.whole_arm ? gripper_wall_barrier(cfg.wall, a.W, a.T, cfg.gripper_radius).h
+                           : plane_barrier(cfg.wall, a.T).h;
+    const Mat3 I = identity3();
+    for (int i = 0; i < L.n_obstacles; ++i)
+      h[m++] = link_cylinder_barrier(L.in.obstacles[i], a.W, a.T, I, I, cfg.gripper_radius + cfg.obstacle_margin).h;
+    return m;
+  }
+
+  // Tilt follows the stylus freely; it only stops where the gripper would enter a margin (or go deeper if
+  // already inside). No CBF slow-down here: the Touch can't push back on tilt, so easing off would just
+  // feel like a sticky wrist. The margin is the buffer. Too far -> the largest safe fraction (6 halvings).
+  double safe_tilt(double phi_des, double roll) const {
+    double h0[1 + kMaxObstacles], h1[1 + kMaxObstacles];
+    const int m = tilt_h(L.phi_cmd, roll, h0);
+    auto ok = [&](double phi) {
+      tilt_h(phi, roll, h1);
+      for (int i = 0; i < m; ++i)
+        if (h1[i] < std::min(h0[i], 0.0) - 1e-6) return false;
+      return true;
+    };
+    const double step = phi_des - L.phi_cmd;
+    if (ok(phi_des)) return phi_des;
+    double lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 6; ++it) {
+      const double mid = 0.5 * (lo + hi);
+      (ok(L.phi_cmd + mid * step) ? lo : hi) = mid;
+    }
+    return L.phi_cmd + lo * step;
+  }
+
+  // Gripper stand-in: each press of button 2 toggles open/closed; the command ramps there smoothly.
+  // teleop only passes it to the arm while button 1 is held, like the rest of the arm.
+  void update_gripper(const Reading& r, double dt) {
+    if (r.button2 && !L.button2_prev) L.grip_closed = !L.grip_closed;
+    L.button2_prev = r.button2;
+    const double goal = L.grip_closed ? cfg.gripper_closed : cfg.gripper_open;
+    if (L.gripper > 100) {  // untouched: send nothing, the gripper stays where it is (like before)
+      if (!L.button2_prev) return;
+      L.gripper = cfg.gripper_closed;  // rest pose is about closed
+    }
+    const double step = cfg.gripper_speed * clamp(dt, 0.0, 0.002);
+    L.gripper += clamp(goal - L.gripper, -step, step);
   }
 
   // 5. desired force (touch frame, stiffness as felt at the stylus), before the safety filter.
@@ -522,6 +582,9 @@ struct HapticApp::Impl {
     s.p_hand = L.p_hand;
     s.p_reached = L.p_reached;
     s.p_tool = L.p_tool;
+    s.gripper_used = L.gripper < 100;
+    s.gripper = s.gripper_used ? L.gripper : 0.0;
+    s.gripper_closing = L.grip_closed;
     shared.state_mtx.unlock();
   }
 
@@ -628,7 +691,7 @@ struct HapticApp::Impl {
     toast->setShowEnabled(false);
     camera->m_frontLayer->addChild(toast);
     if (cfg.viewer) help->setText("leader arm view   [o] obstacles  [q] close the window");
-    else help->setText("hold button 1 = drive   [F1]-[F4] C1-C4   [c] mode  [f] filter  [h] band  [o] obstacles  [v] click  [p] park  [1]-[5] K/alpha  [q] quit");
+    else help->setText(std::string("hold button 1 = drive") + (cfg.gripper_button ? "   button 2 = gripper" : "") + "   [F1]-[F4] C1-C4   [c] mode  [f] filter  [h] band  [o] obstacles  [v] click  [p] park  [1]-[5] K/alpha  [q] quit");
     help->m_fontColor.set(0.6f, 0.6f, 0.6f);
   }
 
@@ -713,6 +776,7 @@ struct HapticApp::Impl {
       else if (s.cbf_removed > 0.001) st << "  -  CBF holding back";
       else if (s.hand_in_wall) st << "  -  hand past the wall";
       if (s.clamped) st << "  -  at reach limit";
+      if (cfg.gripper_button) st << "   gripper " << (!s.gripper_used ? "untouched" : s.gripper_closing ? "CLOSED" : "open");
       if (norm(s.force) > 0.05) st << "   force " << norm(s.force) << " N";
     } else {
       st << "free  -  hold button 1 to drive";

@@ -19,9 +19,17 @@ Parameters  rate_hz 100 | max_speed 3.0 rad/s | engage_tolerance_rad 0.3
             smooth_hz 0 (off) | > 0: low-pass the leader's target (2 stages). For the leader arm, whose raw
             readings arrive as a staircase; the Touch's target is already smooth
             cbf false | true: joint-space CBF filter (cbf.py): wall + /perception/obstacles, joint limits.
-            For the leader arm; the Touch path filters in touch_node. cbf_alpha 3.33 | wall_z 0.015 (= touch.yaml)
-            obstacle_margin 0.02 | gripper_radius 0.03 | forearm_radius 0.03
+            For the leader arm; the Touch path filters in touch_node. cbf_alpha 3.33 | wall_z 0.024 (= touch.yaml)
+            obstacle_margin 0.01 | gripper_radius 0.03 | forearm_radius 0.03
             rest_pose (6 rad, folded) | park_speed 0.5 rad/s
+            grip_lead_ticks 50 (gripper_source hapkit; 0 = off): the gripper goal stays this close to the
+            gripper's position (+ 0.3 ticks per tick/s of speed, max 300). A stalled gripper then squeezes with
+            a force set by this lead (~4 load per tick: 50 -> ~20% torque) instead of the full torque limit.
+            From James's poc/gripper_teleop.py; poc/contact_wall.py relies on it to detect contact.
+            /hapkit/grip_lead (Float64 ticks, hapkit_bridge) replaces it while fresh: proportional grip
+            grip_speed_lead_ticks 60: cap on the speed part (James: up to 300 total). The goal is still that far
+            ahead when the jaws hit, so it sets the impact squeeze: 50 + 60 ticks ~ 45% torque instead of ~100%.
+            Max closing speed ~2.4 rad/s
 """
 
 import time
@@ -33,7 +41,7 @@ from rcl_interfaces.msg import SetParametersResult
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, Empty, Float64, Float64MultiArray
 
-from so101_teleop.arm import JOINTS, LIMITS, fine_timers
+from so101_teleop.arm import JOINTS, LIMITS, TICKS_PER_RAD, fine_timers
 
 GRIPPER = 5  # index of the gripper in JOINTS
 REST_POSE = [0.0, -1.72, 1.55, 1.27, -1.54, 0.38]  # folded, sitting on its base (read off the real arm)
@@ -48,6 +56,10 @@ class Teleop(Node):
         self.engage_tol = float(self.declare_parameter("engage_tolerance_rad", 0.3).value)
         self.stale_s = float(self.declare_parameter("stale_timeout_s", 0.25).value)
         self.gripper_source = self.declare_parameter("gripper_source", "hold").value
+        self.grip_lead = float(self.declare_parameter("grip_lead_ticks", 50.0).value) / TICKS_PER_RAD
+        self.grip_v = 0.0         # gripper speed [rad/s]
+        self.lead_cmd = None      # (lead rad, time) from hapkit_bridge
+        self.grip_speed_lead = float(self.declare_parameter("grip_speed_lead_ticks", 60.0).value) / TICKS_PER_RAD
         self.always_engaged = self.declare_parameter("engage_source", "topic").value == "always"
         fc = float(self.declare_parameter("smooth_hz", 0.0).value)
         self.smooth_a = 1.0 if fc <= 0 else (1 / self.rate_hz) / (1 / self.rate_hz + 1 / (2 * np.pi * fc))
@@ -61,8 +73,8 @@ class Teleop(Node):
             from so101_teleop.cbf import JointCbf
             par = lambda name, default: float(self.declare_parameter(name, default).value)
             urdf = get_package_share_directory("so101_description") + "/urdf/so101.urdf"
-            self.cbf = JointCbf(urdf, LIMITS, alpha=par("cbf_alpha", 10 / 3), wall_z=par("wall_z", 0.015),
-                                margin=par("obstacle_margin", 0.02), gripper_radius=par("gripper_radius", 0.03),
+            self.cbf = JointCbf(urdf, LIMITS, alpha=par("cbf_alpha", 10 / 3), wall_z=par("wall_z", 0.024),
+                                margin=par("obstacle_margin", 0.01), gripper_radius=par("gripper_radius", 0.03),
                                 forearm_radius=par("forearm_radius", 0.03), v_max=self.max_step * self.rate_hz)
 
         self.leader = None        # (5,) arm target from the leader
@@ -81,6 +93,7 @@ class Teleop(Node):
         self.create_subscription(Empty, "/leader/park", self.on_park, 10)
         if self.gripper_source == "hapkit":
             self.create_subscription(Float64, "/hapkit/gripper_cmd", self.on_hapkit, 10)
+            self.create_subscription(Float64, "/hapkit/grip_lead", self.on_lead, 10)
         if self.cbf is not None:
             self.create_subscription(Float64MultiArray, "/perception/obstacles", self.on_obstacles, 10)
         self.pub = self.create_publisher(JointState, "/follower/joint_commands", 10)
@@ -106,6 +119,8 @@ class Teleop(Node):
         q = dict(zip(msg.name, msg.position))
         if all(j in q for j in JOINTS):
             self.follower = np.array([q[j] for j in JOINTS])
+            if len(msg.velocity) == len(msg.name):
+                self.grip_v = dict(zip(msg.name, msg.velocity))[JOINTS[GRIPPER]]
 
     def on_obstacles(self, msg):
         """[id, x, y, r, z_top] per obstacle. Odd values (NaN, huge) are skipped."""
@@ -127,6 +142,10 @@ class Teleop(Node):
 
     def on_hapkit(self, msg):
         self.hapkit_grip = msg.data
+
+    def on_lead(self, msg):
+        if 0.0 < msg.data <= 300.0:
+            self.lead_cmd = (msg.data / TICKS_PER_RAD, time.monotonic())
 
     def on_park(self, _msg):
         if not self.active:  # the key only works released, but check anyway
@@ -185,6 +204,13 @@ class Teleop(Node):
                                        throttle_duration_sec=1.0)
         else:  # rate limit relative to the last goal: smooth even if the target jumps
             self.goal = self.goal + np.clip(target - self.goal, -self.max_step, self.max_step)
+        if self.gripper_source == "hapkit" and self.grip_lead > 0 and self.follower is not None:
+            base = self.grip_lead
+            if self.lead_cmd and time.monotonic() - self.lead_cmd[1] < 0.1:
+                base = self.lead_cmd[0]  # proportional: firmer the further the handle is squeezed past contact
+            lead = min(300 / TICKS_PER_RAD, base + min(0.3 * abs(self.grip_v), self.grip_speed_lead))  # grip force limit
+            pos = self.follower[GRIPPER]
+            self.goal[GRIPPER] = np.clip(self.goal[GRIPPER], pos - lead, pos + lead)
         self.send(self.goal)
 
     def park(self):

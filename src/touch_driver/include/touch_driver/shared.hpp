@@ -83,6 +83,13 @@ struct Config {
   double transient_decay_ms = 15.0;   // e-folding time: gone after ~75 ms
   double transient_lockout_s = 0.15;  // no new hit within this time (no chaining into a buzz)
 
+  // ---- gripper stand-in until the Hapkit is in ROS: stylus button 2 toggles open/closed, published on
+  // /hapkit/gripper_cmd (the topic the Hapkit bridge will use). false when the Hapkit drives it
+  bool gripper_button = true;
+  double gripper_open = 1.2;     // rad (hapkit.py's convention: 0 = closed)
+  double gripper_closed = 0.0;   // rad. Raise it so a closed gripper just holds the cup, not crushes it
+  double gripper_speed = 1.5;    // rad/s, so it closes smoothly
+
   // ---- other forces
   bool tracking_enabled = true;      // [h]: eq. 8 "rubber band" from the hand to the robot
   double tracking_stiffness = 15.0;  // N/m at the stylus (the paper's Kp)
@@ -153,6 +160,9 @@ struct HapticState {
   Arm5 q_follower{};
   Vec3 p_hand{}, p_reached{};  // arm frame, wrist points: where the hand maps, where the arm is sent
   Vec3 p_tool{};               // arm frame: tool tip
+  double gripper = 0;          // gripper command [rad] (button 2 stand-in)
+  bool gripper_closing = false;
+  bool gripper_used = false;   // false until button 2 is first pressed: nothing published
 };
 
 struct Shared {

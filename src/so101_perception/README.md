@@ -30,6 +30,18 @@ ros2 topic echo /perception/obstacles                  # [id, x, y, r, z_top] pe
 
 Window: camera view + top view. Green = obstacle, orange = frozen (the arm is close), blue = arm mask.
 
+**Measured by touch (the demo default)**: `ros2 run so101_perception touch_measure` with the arm limp and the
+driver read-only; touch each object's side 3+ times with the jaw tip. A circle fit with the object's known radius
+gives its centre (~2-3 mm, outliers dropped) in the arm's own frame, saved to `~/so101_demo/obstacles.yaml`.
+The layout measured on 2026-12-07 ships as `config/demo_obstacles.yaml`; `obstacles:=static` uses it when the
+home file doesn't exist. Steps: [README, Re-measure the objects](../../README.md#re-measure-the-objects).
+
+**Snapshot for demos** (`snapshot.py`): press `s` in the window. Each obstacle is matched to a hand-measured
+object in `config/demo_objects.yaml` (by height and width) and saved to `~/so101_demo/obstacles.yaml`: the
+camera's position, the measured size. Stacked objects (a candle on a wide base) get one cylinder per layer.
+Unknown blobs are written commented out. Then `static_obstacles` (or `obstacles:=static` on the teleop launches)
+publishes that file, no camera. Edit the file by hand if something is off.
+
 ## How it works (`geometry.py`, tested in `test/test_geometry.py`)
 
 | step | what | why |

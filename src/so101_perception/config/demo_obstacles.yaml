@@ -1,0 +1,9 @@
+# The demo layout, measured by touch on 2026-12-07 (round 2). Positions are in the ARM frame, so they only hold
+# if the objects sit in the same spots relative to the arm's base (tape them). Moved? ros2 run so101_perception touch_measure.
+# Used by obstacles:=static when ~/so101_demo/obstacles.yaml doesn't exist (that file wins: it's this PC's own measurement).
+# arm frame, m: x out from base_link (3.9 cm behind the base motor), y + = the arm's left. Edit freely.
+obstacles:
+  - {name: bowl, x: 0.325, y: 0.156, r: 0.0746, z_top: 0.0794}
+  - {name: candle, x: 0.302, y: -0.010, r: 0.0524, z_top: 0.0470}
+  - {name: candle, x: 0.302, y: -0.010, r: 0.0300, z_top: 0.4001}
+  - {name: tupperware, x: 0.317, y: -0.190, r: 0.0683, z_top: 0.1969}

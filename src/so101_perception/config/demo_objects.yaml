@@ -1,0 +1,11 @@
+# Demo objects, measured by hand. The camera snapshot (`s` in the obstacles window) finds WHERE they are;
+# these give their exact size. Each object is a stack of cylinders, bottom first: [diameter, height] in cm,
+# height measured from the object's bottom to the top of that layer.
+surface_cm: 1.905   # they stand on the tray (0.75"): added to every height (the arm measures from the table)
+objects:
+  bowl:        # upside-down bowl, sticky note on top
+    layers: [[14.92, 6.03]]                  # 5 7/8" wide, 2 3/8" tall
+  candle:      # in the middle; wide base, thin body
+    layers: [[10.48, 2.79], [6.01, 38.10]]   # base 4 1/8" wide, 1.1" tall; body 2 1/4" wide +5% (6.01 cm), 15" tall overall (14" + 1" margin)
+  tupperware:  # big one, wooden lid, sticky note
+    layers: [[13.65, 17.78]]                 # 5 3/8" wide, 7" tall

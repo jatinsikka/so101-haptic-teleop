@@ -18,6 +18,7 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/empty.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
@@ -63,6 +64,7 @@ class TouchRos : public rclcpp::Node {
       pub_park_ = create_publisher<std_msgs::msg::Empty>("/leader/park", 10);
       pub_force_ = create_publisher<std_msgs::msg::Float64MultiArray>("/touch/force", 10);
       pub_metrics_ = create_publisher<std_msgs::msg::Float64MultiArray>("/touch/metrics", 100);
+      if (cfg_.gripper_button) pub_grip_ = create_publisher<std_msgs::msg::Float64>("/hapkit/gripper_cmd", 10);
     }
     sub_follower_ = create_subscription<sensor_msgs::msg::JointState>(
         "/follower/joint_states", rclcpp::SensorDataQoS(),
@@ -167,6 +169,10 @@ class TouchRos : public rclcpp::Node {
     c.cbf_alpha = num("wall.cbf_alpha", c.cbf_alpha, 0.5, 100.0);   // alpha * dt <= 1 keeps the guarantee
     c.cbf_damping = num("wall.cbf_damping", c.cbf_damping, 0.0, kHardMaxStiffness_N_per_m);  // D x K capped live
 
+    c.gripper_button = declare_parameter("gripper.button2", c.gripper_button);
+    c.gripper_open = num("gripper.open", c.gripper_open, -0.175, 1.745);
+    c.gripper_closed = num("gripper.closed", c.gripper_closed, -0.175, 1.745);
+    c.gripper_speed = num("gripper.speed", c.gripper_speed, 0.1, 5.0);
     c.transient_enabled = declare_parameter("transient.enabled", c.transient_enabled);
     c.transient_gain = num("transient.gain", c.transient_gain, 0.0, 30.0);
     c.transient_max_N = num("transient.max_N", c.transient_max_N, 0.0, touch::kHardMaxTransient_N);
@@ -281,6 +287,12 @@ class TouchRos : public rclcpp::Node {
     f.data.assign(s.force.begin(), s.force.end());
     pub_force_->publish(f);
 
+    if (pub_grip_ && s.gripper_used) {  // button 2 stand-in for the Hapkit
+      std_msgs::msg::Float64 g;
+      g.data = s.gripper;
+      pub_grip_->publish(g);
+    }
+
     const int park = shared_.park_requests.load();  // [p] pressed since the last tick
     if (park != park_sent_) {
       park_sent_ = park;
@@ -314,6 +326,7 @@ class TouchRos : public rclcpp::Node {
   int park_sent_ = 0;
   rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr pub_force_, pub_metrics_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr sub_leader_;
+  rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr pub_grip_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr sub_follower_;
   rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr sub_obstacles_, sub_temps_;
   rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr srv_clear_;

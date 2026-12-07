@@ -13,6 +13,8 @@ Only the timer touches the serial port; the subscriber just stores the latest co
 p_gain, d_gain, accel can be changed live (ros2 param set, or the tune window): the timer writes them.
 """
 
+import time
+
 import numpy as np
 import rclpy
 from rclpy.node import Node
@@ -21,6 +23,8 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray
 
 from so101_teleop.arm import JOINTS, MAX_TEMP_C, WARN_TEMP_C, Arm, fine_timers
+
+HOT_HOLD_S = 5.0  # a hot reading must last this long before the stop (one-off readings don't freeze the arm)
 
 
 class So101Driver(Node):
@@ -41,6 +45,7 @@ class So101Driver(Node):
         self.cmd = None             # latest command (6,), applied once in loop()
         self.torque_on = [False] * 6
         self.overheated = False
+        self.hot_since = None       # when temps first hit MAX_TEMP_C (stop only if it stays there HOT_HOLD_S)
         self.ticks = 0
         if self.can_move:
             self.arm.configure(**{k: v for k, v in gains.items() if v >= 0})
@@ -100,15 +105,8 @@ class So101Driver(Node):
                 temps = self.arm.temperatures()
                 self.pub_temp.publish(Float64MultiArray(data=[float(t) for t in temps]))
                 hot = JOINTS[temps.index(max(temps))]
-                if not self.can_move or self.overheated:
-                    pass  # read-only, or already stopped
-                elif max(temps) >= MAX_TEMP_C:
-                    self.overheated = True
-                    self.get_logger().error(f"OVERHEAT {temps} C >= {MAX_TEMP_C} ({hot}): ignoring commands "
-                                            f"(holding). Let it cool, then restart")
-                elif max(temps) >= WARN_TEMP_C:
-                    self.get_logger().warn(f"{hot} at {max(temps)} C (stop at {MAX_TEMP_C}): is it pushing on "
-                                           f"something? Ease off", throttle_duration_sec=3.0)
+                if self.can_move and not self.overheated:  # read-only or already stopped: nothing to do
+                    self.check_heat(temps, hot)
             except RuntimeError:
                 pass
 
@@ -138,6 +136,27 @@ class So101Driver(Node):
                 self.arm.set_torque(on, True)
                 for j in on:
                     self.torque_on[j] = True
+
+    def check_heat(self, temps, hot):
+        """Stop obeying only if a servo stays at MAX_TEMP_C for HOT_HOLD_S (a one-off reading won't freeze it)."""
+        now = time.monotonic()
+        if max(temps) >= MAX_TEMP_C:
+            if self.hot_since is None:
+                self.hot_since = now
+            if now - self.hot_since >= HOT_HOLD_S:
+                self.overheated = True
+                self.get_logger().error(f"OVERHEAT {temps} C >= {MAX_TEMP_C} ({hot}) for {HOT_HOLD_S:.0f} s: "
+                                        f"ignoring commands (holding). Let it cool, then restart")
+            else:
+                self.get_logger().warn(f"{hot} at {max(temps)} C >= {MAX_TEMP_C}: stopping if it stays there "
+                                       f"{HOT_HOLD_S:.0f} s", throttle_duration_sec=1.0)
+            return
+        if self.hot_since is not None:
+            self.hot_since = None
+            self.get_logger().info(f"back under {MAX_TEMP_C} C ({max(temps)} C): carrying on")
+        if max(temps) >= WARN_TEMP_C:
+            self.get_logger().warn(f"{hot} at {max(temps)} C (stop at {MAX_TEMP_C}): is it pushing on "
+                                   f"something? Ease off", throttle_duration_sec=3.0)
 
     def shutdown(self):
         # follower: keep holding (it would drop). torque_limit lives in RAM, so restore it.

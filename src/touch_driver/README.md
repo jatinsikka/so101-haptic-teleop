@@ -20,6 +20,7 @@ Click the window once so it gets the keys. Every change pops up on screen and pr
 | key | does | when |
 |---|---|---|
 | button 1 | hold = engage (clutch / deadman) | |
+| button 2 | only with `gripper:=button` (touch_teleop): gripper open / closed, published on `/hapkit/gripper_cmd`. By default the Hapkit handle drives it (so101_teleop `hapkit_bridge`) | the arm follows while button 1 is held |
 | `F1`–`F4` | study condition **C1–C4** in one press (mode, filter, band off, K/α from the config); shown in the top line, sent in `/touch/metrics`. `condition:=N` at launch | button released |
 | `c` | mode: **OFF → IMPEDANCE → CBF** (wall turns grey / red / blue) | button released |
 | `f` | CBF filter on the arm in **every** mode (the paper's user-study setup) | button released |
@@ -73,7 +74,7 @@ x_cmd += u·dt               then: floor backstop -> analytic IK -> joint speed 
 
 **Camera obstacles** (`so101_perception`): each obstacle is a vertical cylinder. Beside it the barrier is the
 distance to the side; above it, the height over the top, so you can reach over it. Each obstacle gets one rule per
-link, all 3 cm thick plus `obstacles.margin` (2 cm): the **gripper** (wrist → tip), the **forearm**
+link, all 3 cm thick plus `obstacles.margin` (1 cm): the **gripper** (wrist → tip), the **forearm**
 (elbow → wrist) and the **upper arm** (shoulder → elbow). The closest of 9 points on each link decides.
 
 **Whole arm** (`arm_barriers.hpp`, `obstacles.whole_arm: true`). The filter's variable is still the wrist's
@@ -82,6 +83,12 @@ bends pan, lift and elbow, so a link point moves by `v = J_p J_W⁻¹ u` (J = ho
 `∇h·v ≥ −α·h` becomes `(J_W⁻ᵀ J_pᵀ ∇h)·u ≥ −α·h`, still linear in `u`, so it drops into the same QP. The wall also
 acts on the whole gripper body (pointing down: the tip; tilted: the jaws' underside) and on the elbow.
 `whole_arm: false` is the paper's setup: tip vs wall, gripper vs obstacles.
+
+**Tilt goes through the barriers too.** `u` only moves the wrist point; tilting the stylus swings the gripper
+about it (16 cm, ~2.8 cm at the tip per 10° of stylus). With the filter on, the tilt follows the stylus freely
+and only stops where the gripper would enter a margin (wall or obstacle; no deeper if already inside). No CBF
+slow-down for tilt: the Touch can't push back on it, so easing off felt like a sticky wrist; the margin is the
+buffer. Roll is free: the gripper is a cylinder about its own axis.
 
 If a link is already inside an obstacle's margin (a box set down against the arm, camera noise), its rule becomes
 "don't go deeper": the arm never moves on its own, and the rules can't contradict each other.

@@ -14,11 +14,14 @@ the leader's target is a stream of small steps, and a servo ramp brakes and rest
 smooth_hz:=8 low-passes the leader's target (2 stages, ~40 ms lag). Lower = smoother, laggier.
 The CHAI3D window opens too (no Touch needed): ghost = the leader in your hand, solid = the real arm.
 gui:=false = no window.
+obstacles:=static | camera | none, obstacle_list:=... (as touch_teleop).
 """
 
+import os
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -26,6 +29,22 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 from so101_teleop.profiles import pick
+
+
+def obstacle_nodes(get):
+    """obstacles:=static (obstacle_list, else obstacle_file, else the repo's demo layout) | camera | none."""
+    src = get("obstacles")
+    if src == "static":
+        flat = [float(v) for v in get("obstacle_list").replace(",", " ").replace(";", " ").split()]
+        path = os.path.expanduser(get("obstacle_file"))
+        if not os.path.exists(path):  # a new PC: the layout measured by touch, shipped in the repo
+            path = get_package_share_directory("so101_perception") + "/config/demo_obstacles.yaml"
+        params = [{"obstacles": flat}] if flat else [{"file": path}]
+        return [Node(package="so101_perception", executable="static_obstacles", name="static_obstacles",
+                     output="screen", parameters=params)]
+    if src == "camera":
+        return [Node(package="so101_perception", executable="obstacles", name="obstacles", output="screen")]
+    return []
 
 
 def nodes(context):
@@ -44,7 +63,7 @@ def nodes(context):
         touch = Path(get_package_share_directory("touch_driver")) / "launch" / "touch.launch.py"
         gui = [IncludeLaunchDescription(PythonLaunchDescriptionSource(str(touch)), launch_arguments={
             "viewer": "true", "wall_mode": "cbf" if get("cbf") == "true" else "off"}.items())]
-    return gui + [
+    return obstacle_nodes(get) + gui + [
         Node(package="so101_teleop", executable="so101_driver", name="driver", namespace="follower",
              output="screen",
              parameters=[{"port": get("port"), "can_move": move, "hold_on_start": move, "release_on_exit": False,
@@ -69,6 +88,13 @@ def generate_launch_description():
         DeclareLaunchArgument("move", default_value="false", description="true = the follower may move"),
         DeclareLaunchArgument("profile", default_value="stable", description="stable | normal | fast"),
         DeclareLaunchArgument("fast", default_value="false", description="true = reactive profile"),
+        DeclareLaunchArgument("obstacles", default_value="none",
+                              description="static (hard-coded, no camera) | camera (RealSense) | none (run one yourself)"),
+        DeclareLaunchArgument("obstacle_list", default_value="",
+                              description="static obstacles, 4 numbers each in m: x y r z_top; ... (empty = obstacle_file)"),
+        DeclareLaunchArgument("obstacle_file", default_value="~/so101_demo/obstacles.yaml",
+                              description="static obstacles file (touch_measure or the camera snapshot); "
+                                          "missing = the repo's demo layout (so101_perception/config/demo_obstacles.yaml)"),
         DeclareLaunchArgument("gui", default_value="true", description="CHAI3D window (no Touch needed)"),
         DeclareLaunchArgument("smooth_hz", default_value="8.0", description="leader target low-pass [Hz], 0 = off"),
         DeclareLaunchArgument("cbf", default_value="true", description="joint-space CBF: wall + obstacles"),

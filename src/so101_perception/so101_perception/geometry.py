@@ -12,7 +12,7 @@ An obstacle is a vertical cylinder: center (x, y), radius r, top height z_top (i
 
 import math
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
@@ -41,6 +41,29 @@ def crop(points, x_range, y_range, z_range):
     keep = ((x_range[0] <= x) & (x <= x_range[1]) & (y_range[0] <= y) & (y <= y_range[1])
             & (z_range[0] <= z) & (z <= z_range[1]))
     return points[keep]
+
+
+class PointGrid:
+    """Fast steps 1-3 for a fixed camera: each pixel's ray, already in the arm frame, is computed once.
+    Per frame: z = depth * ray_z + t_z for every pixel, crop on z (drops the table: > 99% of pixels),
+    then x and y only for what's left. Same points as crop(to_base(depth_to_points(...))), ~10x faster.
+    Takes the depth image already strided (depth[::stride, ::stride]) and edge-cleaned."""
+
+    def __init__(self, shape, fx, fy, cx, cy, stride, T_base_cam):
+        v, u = np.mgrid[0:shape[0]:stride, 0:shape[1]:stride]
+        rays = np.column_stack((((u - cx) / fx).ravel(), ((v - cy) / fy).ravel(), np.ones(u.size)))
+        self.dirs = (rays @ T_base_cam[:3, :3].T).astype(np.float32)  # base-frame direction per unit depth
+        self.t = T_base_cam[:3, 3].astype(np.float32)
+
+    def points(self, depth_strided, x_range, y_range, z_range):
+        d = depth_strided.ravel().astype(np.float32, copy=False)
+        z = d * self.dirs[:, 2] + self.t[2]
+        keep = (d > 0) & (z >= z_range[0]) & (z <= z_range[1])
+        d, dirs, z = d[keep], self.dirs[keep], z[keep]
+        x = d * dirs[:, 0] + self.t[0]
+        y = d * dirs[:, 1] + self.t[1]
+        keep = (x >= x_range[0]) & (x <= x_range[1]) & (y >= y_range[0]) & (y <= y_range[1])
+        return np.column_stack((x[keep], y[keep], z[keep])).astype(np.float64)
 
 
 # ---- 4. the arm (forward kinematics straight from the URDF)
@@ -125,8 +148,11 @@ class Blob:
     z_top: float  # height of its top [m]
 
 
-def find_blobs(points, x_range, y_range, cell=0.01, min_points=3, min_cells=4, top_band=0.01):
+def find_blobs(points, x_range, y_range, cell=0.01, min_points=3, min_cells=4, top_band=0.01, low_h=0.06):
     """Top-down occupancy grid: a cell is full if >= min_points land in it.
+    Low AND thin things are erased first: cells under low_h tall that are only 1-2 cells wide (a tray's rim,
+    a cable). Otherwise a rim touching two cups glues them into one huge blob. Solid objects of any height,
+    and anything taller than low_h, are kept.
     Touching full cells form one blob (8-connected). Blobs smaller than min_cells are noise.
     top_band: points within this of the top count as the top surface."""
     if len(points) == 0:
@@ -138,7 +164,12 @@ def find_blobs(points, x_range, y_range, cell=0.01, min_points=3, min_cells=4, t
     counts = np.zeros((ny, nx), dtype=np.int32)
     np.add.at(counts, (iy, ix), 1)
     occ = (counts >= min_points).astype(np.uint8)
-    occ = cv2.morphologyEx(occ, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))  # fill 1-cell holes
+    top_z = np.zeros((ny, nx))
+    np.maximum.at(top_z, (iy, ix), points[:, 2])
+    low = occ & (top_z < low_h)
+    solid_low = cv2.morphologyEx(low, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))  # erases 1-2 cell wide lines
+    occ = (occ & ~low) | solid_low
+    occ = fill_holes(occ)  # a cup seen from above is a ring: fill it, but never bridge two objects
     n, labels, stats, _ = cv2.connectedComponentsWithStats(occ, connectivity=8)
 
     blobs = []
@@ -159,6 +190,17 @@ def find_blobs(points, x_range, y_range, cell=0.01, min_points=3, min_cells=4, t
         r = float(np.hypot(p[:, 0] - cx, p[:, 1] - cy).max()) + 0.003
         blobs.append(Blob(float(cx), float(cy), r, z_top))
     return blobs
+
+
+def fill_holes(occ):
+    """Fill empty cells that are enclosed by full ones (not reachable from the grid's border).
+    Unlike a morphological close, it never joins two separate objects across a 1-cell gap."""
+    pad = np.pad(occ, 1)
+    mask = np.zeros((pad.shape[0] + 2, pad.shape[1] + 2), np.uint8)
+    outside = pad.copy()
+    cv2.floodFill(outside, mask, (0, 0), 1)  # everything reachable from the border becomes 1
+    holes = outside[1:-1, 1:-1] == 0
+    return occ | holes.astype(occ.dtype)
 
 
 def drop_edges(depth_m, jump=0.015):
@@ -188,6 +230,9 @@ class Track:
     hits: int = 1         # frames it was seen in
     last_seen: float = 0  # s
     held: bool = False    # arm too close to see it: frozen where it was last seen
+    vx: float = 0.0       # velocity estimate [m/s], for prediction
+    vy: float = 0.0
+    t_move: float = 0.0   # last position update [s]
 
     def center(self):
         return np.array([self.x, self.y, self.z_top])
@@ -197,7 +242,10 @@ class Track:
 class Tracker:
     """Turns noisy per-frame blobs into stable obstacles.
       - a new blob must show up in `confirm` frames in a row before it counts (no flicker)
-      - matched blobs smooth the obstacle (low-pass, alpha)
+      - matched blobs smooth the obstacle (low-pass). Position: alpha_still while it jitters in place
+        (< still_m per frame, steady barrier), alpha_move once it really moves (follows fast).
+        Size and height always alpha_shape: they don't change when an object slides.
+      - a velocity estimate lets predicted(lead) publish where it is NOW, not where the frame saw it
       - near the arm, an obstacle is FROZEN: the arm hides it from the camera and the arm mask eats its
         edge, so what's seen there is wrong. Obstacles are assumed static while the arm is close.
       - new blobs near the arm are ignored (leftovers of the arm itself)
@@ -207,7 +255,13 @@ class Tracker:
     match_m: float = 0.04
     confirm: int = 3
     forget_s: float = 1.0
-    alpha: float = 0.3
+    alpha_move: float = 0.3      # = alpha_still: plain low-pass (fast_tracking raises it)
+    alpha_still: float = 0.3
+    alpha_shape: float = 0.3
+    still_m: float = 0.004       # per-frame jitter of a still object's center (~1 point spacing)
+    v_alpha: float = 0.5         # velocity low-pass
+    v_min: float = 0.03          # m/s: slower than this counts as still (no prediction from noise)
+    v_max: float = 0.5           # m/s: clamp, a glitch can't throw the barrier across the table
     arm_margin: float = 0.05
     tracks: list = field(default_factory=list)
     next_id: int = 0
@@ -228,19 +282,29 @@ class Tracker:
             tr.last_seen = t
             if tr.held:
                 continue  # seen, but not trusted: keep the old shape
-            a = self.alpha
-            tr.x += a * (b.x - tr.x)
-            tr.y += a * (b.y - tr.y)
-            tr.r += a * (b.r - tr.r)
-            tr.z_top += a * (b.z_top - tr.z_top)
+            dx, dy = b.x - tr.x, b.y - tr.y
+            a = self.alpha_move if math.hypot(dx, dy) > self.still_m else self.alpha_still
+            x0, y0 = tr.x, tr.y
+            tr.x += a * dx
+            tr.y += a * dy
+            s = self.alpha_shape
+            tr.r += s * (b.r - tr.r)
+            tr.z_top += s * (b.z_top - tr.z_top)
+            dt = t - tr.t_move
+            if 1e-3 < dt < 0.2:  # velocity from consecutive frames only
+                tr.vx += self.v_alpha * ((tr.x - x0) / dt - tr.vx)
+                tr.vy += self.v_alpha * ((tr.y - y0) / dt - tr.vy)
+            tr.t_move = t
             tr.hits += 1
         for b in unmatched:
             if ArmModel.near(np.array([[b.x, b.y, b.z_top]]), arm_segs, self.arm_margin + b.r)[0]:
                 continue
-            self.tracks.append(Track(self.next_id, b.x, b.y, b.r, b.z_top, last_seen=t))
+            self.tracks.append(Track(self.next_id, b.x, b.y, b.r, b.z_top, last_seen=t, t_move=t))
             self.next_id += 1
         keep = []
         for tr in self.tracks:
+            if tr.held or tr.t_move != t:  # frozen or not seen this frame: don't predict it moving
+                tr.vx = tr.vy = 0.0
             if tr.held:
                 tr.last_seen = t if tr.hits >= self.confirm else tr.last_seen
             gone = t - tr.last_seen > (self.forget_s if tr.hits >= self.confirm else 0.2)
@@ -250,6 +314,19 @@ class Tracker:
 
     def obstacles(self):
         return [tr for tr in self.tracks if tr.hits >= self.confirm]
+
+    def predicted(self, lead_s):
+        """Confirmed obstacles moved ahead by lead_s along their velocity (the camera + processing delay),
+        so the barrier sits where the object is now. Still or frozen ones are unchanged."""
+        out = []
+        for tr in self.obstacles():
+            v = math.hypot(tr.vx, tr.vy)
+            if v < self.v_min or tr.held:
+                out.append(tr)
+                continue
+            k = min(v, self.v_max) / v * min(max(lead_s, 0.0), 0.2)
+            out.append(replace(tr, x=tr.x + k * tr.vx, y=tr.y + k * tr.vy))
+        return out
 
     @staticmethod
     def _arm_inside(tr, segs, core=0.02):
@@ -262,7 +339,8 @@ class Tracker:
     def _arm_close(self, tr, segs, camera_pos):
         """Arm within arm_margin of the obstacle, or blocking the camera's view of its top."""
         top = tr.center()
-        if ArmModel.near(top[None, :], segs, tr.r + self.arm_margin)[0]:
+        # radius capped: an obstacle that got too big would count the arm as close, freeze, and never shrink back
+        if ArmModel.near(top[None, :], segs, min(tr.r, 0.05) + self.arm_margin)[0]:
             return True
         if camera_pos is None:
             return False

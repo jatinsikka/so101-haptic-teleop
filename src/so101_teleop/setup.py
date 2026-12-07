@@ -28,6 +28,7 @@ setup(
             "tune = so101_teleop.tune:main",
             "servo_sweep = so101_teleop.servo_sweep:main",
             "trial_logger = so101_teleop.trial_logger:main",
+            "hapkit_bridge = so101_teleop.hapkit_bridge:main",
         ],
     },
 )
