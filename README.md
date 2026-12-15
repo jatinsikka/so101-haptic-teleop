@@ -13,9 +13,9 @@ Force feedback for a low-cost robot arm, without force sensors. A **Geomagic Tou
 
 ROS 2 Jazzy on native Windows, CHAI3D for the Touch, 1 kHz haptics, 100 Hz servo bus.
 
-| Touch station | Hapkit gripper control |
+| Operator station: Hapkit (gripper) and Touch (arm) | The follower in the study task |
 |---|---|
-| ![Operator station](docs/images/touch_station.jpg) | ![Hapkit and SO-101](docs/images/hapkit_gripper.jpg) |
+| ![Hapkit and Geomagic Touch](analysis/figures/photos/operator_station.jpg) | ![SO-101 at the candlestick](analysis/figures/photos/workspace.jpg) |
 
 ## Results
 
@@ -25,7 +25,8 @@ obstacle in four conditions:
 - Grip feedback lowered grip force and cut crushed or dropped cups from 0.51 to 0.13 per trial for the three participants who received it.
 - Boundary force did not shorten completion time.
 
-With four participants these are directions, not significant differences.
+With four participants these are directions, not significant differences. The data, analysis scripts and figure
+code are in [analysis/](analysis/README.md).
 
 > J. Belanger, J. Sikka, and A. Majewicz Fey, "Whole-Arm Boundary Constraints and Servo-Telemetry Grip Feedback for
 > Haptic Teleoperation of a Low-Cost Arm," ME 384R final report, The University of Texas at Austin, Fall 2026.
@@ -35,7 +36,7 @@ The code used in the study is tagged
 
 ## Contents
 
-[Demo day](#demo-day) · [The user study](#the-user-study) · [Packages](#packages) · [Architecture](#architecture) ·
+[Demo day](#demo-day) · [The user study](#the-user-study) · [Analysis](analysis/README.md) · [Packages](#packages) · [Architecture](#architecture) ·
 [Run](#run) · [Paper demo](#paper-demo-wall-modes) · [Measure it](#measure-it) · [Debugging](#debugging) · [Team](#team)
 
 **New PC?** Follow [SETUP.md](SETUP.md) once (ROS 2, Visual Studio, CHAI3D, Touch drivers), then `.\check_setup.ps1`.
