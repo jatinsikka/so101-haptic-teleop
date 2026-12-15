@@ -75,6 +75,9 @@
 | 12-07 | wall down 1 cm: z 2.4 cm (0.5 cm above the tray), floor_below 1.2 -> 0.2 cm so the backstop stays 3 mm above the tray | requested; the floor must never sit below the tray (stalled elbow pressing into it overheated before) |
 | 12-07 | grip feedback: C1-C3 (F1-F3) always silent, even with grip_feedback:=on; tap shape now parameters tap_freq_hz / tap_decay_s, back to James's 20 Hz / 0.25 s (40 Hz / 0.15 s tried: felt weaker, the Hapkit's friction eats short fast taps) | F3 still gave grip force because `on` overrode the condition |
 | 12-07 | demo laptop: measured layout ships in the repo (`config/demo_obstacles.yaml`, used when `~/so101_demo/obstacles.yaml` is missing); `touch_measure` tool (circle fit, drops all off-circle touches at once); README Demo day guide | the layout lived only in this PC's home folder; re-measuring on the day must take minutes |
+| 12-13 | **User study:** four participants, C1–C4 in Williams order, eight trials each (125 analyzed). Code tagged `study-2026-12-13` | the report's Experiment 1 |
+| 12-14 | SO-101 leader can push back (`leader_feedback:=true`): stuck follower joints pull the leader toward the follower, so the CBF's boundaries are felt too. Ported from `so101_isaac`'s position-position teleop; not yet tested with users | the leader arm had the boundaries but no force |
+| 12-14 | condition names match the report (C1 Unassisted, C2 Constraint, C3 Boundary feedback, C4 Full system); table-gap defaults 15 → 5 mm (wall 5 mm above the tray); README project page, study section, glossary | report submission |
 
 ## Gotchas
 - **Every terminal:** `. .\ros2_env.ps1` (loads MSVC + ROS). Without it: `ModuleNotFoundError: so101_teleop`.
@@ -92,7 +95,10 @@
 - **`.solution/` is gitignored.** Never push it.
 
 ## Open items
-- [ ] Full metrics run (OFF vs IMPEDANCE vs CBF at several K/α), then the slide.
-- [ ] Explain the one CBF sample commanded below the wall.
-- [ ] Reduce sag (torque limit / gains) or raise the wall so table hits mean overshoot.
-- [ ] Hapkit gripper (`/hapkit/gripper_cmd`), then the camera barriers (CBF around detected objects).
+From the report's limitations and future work:
+- [ ] Test `leader_feedback` with users, against the Touch.
+- [ ] Grow the gripper radius while an object is held (the open jaws and the carried object aren't modeled).
+- [ ] Push an arm that sagged into a margin back out; compensate gravity sag in the commanded arm.
+- [ ] Contact detection for soft objects that barely stall the gripper.
+- [ ] Scale the Hapkit wall with object stiffness (planned, not done).
+- [ ] Camera calibration good enough (< 1 cm) to track obstacles live.

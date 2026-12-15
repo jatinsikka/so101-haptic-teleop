@@ -1,12 +1,44 @@
-# ros2_ws: haptic teleop of the SO-101 (ROS 2 Jazzy, native Windows)
+# SO-101 Haptic Teleoperation
 
-The Geomagic Touch drives a real SO-101 arm, with a virtual fixture (a plane above the table) after
-**Bloom et al., IEEE ToH 2026**: **OFF** (no fixture), **IMPEDANCE** (spring wall) or **CBF** (control barrier
-function: the arm slows down before the wall; you feel how hard it brakes), plus a "rubber band" tracking force.
-Obstacles on the table are barriers too (the whole arm), and the Hapkit drives the gripper with grip-force feedback.
+Force feedback for a low-cost robot arm, without force sensors. A **Geomagic Touch** drives an
+[SO-101](https://github.com/TheRobotStudio/SO-ARM100) arm and a **Hapkit** drives its gripper:
+
+- **Boundaries you can feel.** A control barrier function (CBF) safety filter keeps a model of the *whole* arm
+  away from the table and the objects on it, and the Touch renders the filter's correction as force
+  (after Bloom et al., IEEE ToH 2026).
+- **Grip you can feel.** Contact is detected from the gripper servo's own position telemetry, and the Hapkit
+  renders it as a wall with a short tap at impact. Squeeze past it and the grip gets firmer.
+- **Obstacles measured with the arm itself.** Touch the tip to each object a few times; a circle fit places it to
+  ~2-3 mm.
+
+ROS 2 Jazzy on native Windows, CHAI3D for the Touch, 1 kHz haptics, 100 Hz servo bus.
+
+| Touch station | Hapkit gripper control |
+|---|---|
+| ![Operator station](docs/images/touch_station.jpg) | ![Hapkit and SO-101](docs/images/hapkit_gripper.jpg) |
+
+## Results
+
+In a four-person pilot study ([details](#the-user-study)), operators moved a stack of paper cups around an
+obstacle in four conditions:
+- With the constraint, observed collisions fell from 0.38 to 0.09 per trial, and the modeled arm reached an obstacle in 2 of 94 trials (vs 19 of 31 without it), with no longer completion times on average.
+- Grip feedback lowered grip force and cut crushed or dropped cups from 0.51 to 0.13 per trial for the three participants who received it.
+- Boundary force did not shorten completion time.
+
+With four participants these are directions, not significant differences.
+
+> J. Belanger, J. Sikka, and A. Majewicz Fey, "Whole-Arm Boundary Constraints and Servo-Telemetry Grip Feedback for
+> Haptic Teleoperation of a Low-Cost Arm," ME 384R final report, The University of Texas at Austin, Fall 2026.
+
+The code used in the study is tagged
+[`study-2026-12-13`](https://github.com/jatinsikka/so101-haptic-teleop/tree/study-2026-12-13).
+
+## Contents
+
+[Demo day](#demo-day) · [The user study](#the-user-study) · [Packages](#packages) · [Architecture](#architecture) ·
+[Run](#run) · [Paper demo](#paper-demo-wall-modes) · [Measure it](#measure-it) · [Debugging](#debugging) · [Team](#team)
 
 **New PC?** Follow [SETUP.md](SETUP.md) once (ROS 2, Visual Studio, CHAI3D, Touch drivers), then `.\check_setup.ps1`.
-**Demo?** [Demo day](#demo-day) is all you need.
 
 ## Demo day
 
@@ -62,17 +94,18 @@ Press the key with button 1 released. The top line of the window names the condi
 
 | key | condition | do | what they see |
 |---|---|---|---|
-| `F1` | **C1 unassisted** | drive the gripper down, then into the candle | nothing stops the arm: it can hit the tray and the candle |
-| `F2` | **C2 boundary, no force** | the same moves | the arm stops ~0.5 cm above the tray and ~1 cm from each object, but you feel nothing: your hand drifts away from the arm |
-| `F3` | **C3 boundary + force** | the same, then slide along the candle | the same stops, and now you **feel** the barrier push back before contact (harder the faster you come in); the gripper slides around the candle |
-| `F4` | **C4 full system** | pick up the firm object with the Hapkit | all of C3 **plus grip feedback**: the handle stops (with a tap) when the jaws close on the object; squeezing harder grips firmer |
+| `F1` | **C1 Unassisted** | drive the gripper down, then into the candle | nothing stops the arm: it can hit the tray and the candle |
+| `F2` | **C2 Constraint** (no force) | the same moves | the arm stops ~0.5 cm above the tray and ~1 cm from each object, but you feel nothing: your hand drifts away from the arm |
+| `F3` | **C3 Boundary feedback** | the same, then slide along the candle | the same stops, and now you **feel** the barrier push back before contact (harder the faster you come in); the gripper slides around the candle |
+| `F4` | **C4 Full system** | pick up the firm object with the Hapkit | all of C3 **plus grip feedback**: the handle stops (with a tap) when the jaws close on the object; squeezing harder grips firmer |
 
 Grip feedback is **only in C4** (F1-F3: the handle never pushes back), so going C3 -> C4 shows what it adds.
 Grasp a **firm** object (hard cup, block): a paper cup gives under the jaws before the gripper stalls, so the
 contact comes late. In C3/C4, reach over the bowl and lower the wrist: the forearm and gripper stop above it too.
 
 Extras: `c` cycles the wall modes OFF / IMPEDANCE / CBF ([the paper's result](#paper-demo-wall-modes)).
-The leader arm shows the same barriers without haptics: `ros2 launch so101_teleop leader_teleop.launch.py move:=true obstacles:=static`.
+The leader arm shows the same barriers: `ros2 launch so101_teleop leader_teleop.launch.py move:=true obstacles:=static`
+(add `leader_feedback:=true` and the leader pushes back; not yet tested with users).
 
 ### 6. If something goes wrong
 
@@ -103,6 +136,54 @@ The arm's own tip measures them, so the barriers match the arm to ~2-3 mm (the c
 Object sizes (diameter, height in cm, tray included) are in
 [demo_objects.yaml](src/so101_perception/config/demo_objects.yaml): edit them there for new objects.
 
+## The user study
+
+How the sessions in the report were run (Dec 13, 2026, four participants, code tag `study-2026-12-13`).
+
+**Setup.** The layout of [Demo day](#demo-day) steps 2-3: bowl, candlestick and container on the tray, at the
+touch-measured positions ([demo_obstacles.yaml](src/so101_perception/config/demo_obstacles.yaml)); the camera was
+not used (3-5 cm calibration error). A stack of five paper cups stands upside down on the container's lid.
+
+**Terminal 1**, the system (the default `stable` motion profile: joints limited to 2.5 rad/s; it overrides the
+`max_joint_speed` in `touch.yaml`). The launch also starts the Hapkit bridge:
+```powershell
+ros2 launch so101_teleop touch_teleop.launch.py move:=true enable_force:=true obstacles:=static port:=COMx hapkit_port:=COMy
+```
+**Terminal 2**, the trial logger (one key per trial; files go to `~\so101_study\<ID>\`, never into the repo):
+```powershell
+ros2 run so101_teleop trial_logger --participant S1 --order C1,C2,C4,C3 --trials 8
+```
+`--order` is that participant's Williams sequence. Keys: `space` start / end a trial, `c` crushed, `d` dropped,
+`f` failed, `x` discard. Set each condition with `F1`-`F4` in the Touch window (button 1 released); the logger
+warns if the window is on another one.
+
+**Session.** Practice in all four conditions in the order C4, C1, C2, C3; then for each condition of the sequence,
+eight trials (grasp the stack, carry it around the candlestick, set it on the bowl, return to rest) and the
+NASA-TLX form.
+
+**Conditions** (Table II of the report). In all four, the Touch renders the reach-limit spring and damping, the
+tracking force ("rubber band") is off, and the gripper runs the same way (contact detection and grip lead on).
+
+| key | condition | CBF constraint | boundary force (Touch) | grip feedback (Hapkit) |
+|---|---|---|---|---|
+| `F1` | C1 Unassisted | | | |
+| `F2` | C2 Constraint | yes | | |
+| `F3` | C3 Boundary feedback | yes | yes | |
+| `F4` | C4 Full system | yes | yes | yes |
+
+**Glossary** (code → report).
+
+| in the code | in the report |
+|---|---|
+| CBF filter, `filter_always`, wall / obstacle barriers | the constraint |
+| CBF force, `D·(u* − u)` | boundary force |
+| Hapkit wall + tap (`hapkit_bridge`, `contact_wall.py`) | grip feedback |
+| `grip_lead`, lead ticks | grip lead (commanded grip force) |
+| ghost arm, commanded target | commanded arm |
+| `margin`, `gripper_radius` | margin, link half-width |
+| rubber band | tracking force (off in the study) |
+| `obstacles:=static`, `touch_measure` | the touch-measured obstacle layout |
+
 ## Packages
 
 | package | what |
@@ -116,16 +197,21 @@ Object sizes (diameter, height in cm, tray included) are in
 
 ```
 Touch ─1 kHz─ touch_node ── /leader/joint_states ─► teleop ── /follower/joint_commands ─► driver ─► SO-101 (COM3)
-                 ▲  │        /leader/engaged      ─►                                         │
-                 │  └─ /touch/metrics ─► wall_metrics (CSV)                                  │
-                 └─────────────────────────── /follower/joint_states ◄────────────────────────┘
+               ▲  ▲  │       /leader/engaged      ─►   ▲                                      │
+               │  │  └─ /touch/metrics ─► trial_logger, wall_metrics (CSV)                    │
+               │  └──── /perception/obstacles ◄─ static_obstacles (or the camera)             │
+               └─────────────────────────────── /follower/joint_states ◄──────────────────────┤
+Hapkit (COM6) ◄─► hapkit_bridge ── /hapkit/gripper_cmd, /hapkit/grip_lead ─┘   gripper telemetry ┘
 ```
 
-- **touch_node:** stylus → arm target (tracking + CBF filter + IK) → forces at the stylus.
-- **teleop:** forwards the target only while button 1 is held; refuses to start > 0.3 rad from the real arm; speed-limited.
+- **touch_node:** stylus → arm target (CBF filter + IK) → forces at the stylus. 1 kHz.
+- **teleop:** forwards the target only while button 1 is held; refuses to start > 0.3 rad from the real arm;
+  speed-limited.
 - **driver:** the only program on the serial port. 100 Hz. Publishes servo temperatures (shown live in the
-  Touch window); warns at 48 °C, stops at 55 °C.
-- **wall_metrics:** measures how the real arm meets the wall (overshoot, sag, approach speed, table hits).
+  Touch window); warns at 48 °C, stops if a servo stays at 55 °C for 5 s.
+- **hapkit_bridge:** handle → gripper; detects contact from the gripper's motion and sends the Hapkit a wall,
+  which its Arduino renders at 1 kHz.
+- **static_obstacles:** publishes the touch-measured object layout as cylinders.
 
 ## Run
 
@@ -149,22 +235,31 @@ ros2 run so101_teleop release COM3                                     # torque 
 | `wall_mode` | impedance | start in `off`, `impedance` or `cbf` (key `c` cycles) |
 | `p_gain`, `d_gain`, `accel`, `torque_limit` | profile | servo overrides, e.g. `p_gain:=20 accel:=120` |
 
-**Leader arm:** joint to joint, smoothed (8 Hz), through a **joint-space CBF** (paper eq. 22,
-`so101_teleop/cbf.py`): the wall, camera obstacles (gripper *and* forearm) and joint limits. No forces: the
-leader can't push back, so this is the "safety filter without haptics" condition. `cbf:=false` turns it off.
-The follower takes over once the leader matches its pose within 0.3 rad on every joint: start with both folded.
-The CHAI3D window opens in viewer mode (no Touch needed): ghost = the leader in your hand, solid = the real arm, so you
-see the two drift apart when the CBF holds the arm back. `gui:=false` = no window.
+**Controls**
+- **Stylus button 1:** hold to drive. Release and the arm holds still; press again to re-grip anywhere.
+- **Hapkit handle:** opens and closes the gripper (left stop = closed; push it there once after launch).
+  `gripper:=button` uses Touch button 2 instead, `gripper:=hold` keeps the gripper still.
+- **Keys in the window** (button released): `F1`–`F4` study condition C1–C4, `c` wall mode, `f` filter in every
+  mode, `h` tracking force, `o` obstacles on/off, `v` contact click, `p` park the arm (before Ctrl+C),
+  `↑↓` K, `←→` α, `1`–`5` K/α presets, `q` quit ([full list](src/touch_driver/README.md#run)).
+- On Ctrl+C the arm keeps holding its pose. Servo gains stay in the servos until the next launch or power-off.
 
-Stylus: button 1 = drive (hold). Gripper: the Hapkit handle (`hapkit_bridge`, COM6, read-only; left stop = closed,
-push it there once after launch). When the gripper closes on something, the handle stops there (a wall + a tap,
-James's `poc/contact_wall.py`); off in C1-C3, `grip_feedback:=on|off` to force it. Proportional grip: squeezing
-the handle past the contact point grips firmer (goal 50 -> 200 ticks ahead of the gripper over 2 cm) and the
-handle pushes back harder in the same proportion, so what you feel tracks the real grip force
-(`grip_mode:=fixed` = always the light 50-tick grip). C1-C3 grip the same way, just without feeling it. `gripper:=button` = Touch button 2 toggles instead, `gripper:=hold` = gripper stays.
-Keys in the window: `F1`–`F4` study condition C1–C4, `c` mode, `f` filter always, `h` rubber band, `o` camera obstacles, `v` contact click, `p` park the arm (before Ctrl+C), `↑↓` K, `←→` α, `1`–`5` K/α, `q` quit
-([full list](src/touch_driver/README.md#run)).
-On Ctrl+C the follower keeps holding its pose. Servo gains stay in the servos until the next launch or power-off.
+**Grip feedback.** When the gripper closes on something, the Hapkit handle stops there: a wall plus a short tap
+(James's `poc/contact_wall.py`). Squeezing past the contact point grips firmer (the servo goal runs 50 → 200
+ticks ahead of the gripper over 2 cm), and the handle pushes back harder in proportion, so what you feel tracks
+the real grip. Off in C1–C3; `grip_feedback:=off` turns it off everywhere, `grip_mode:=fixed` keeps the light
+50-tick grip.
+
+**SO-101 leader arm** (`leader_teleop.launch.py`, leader on COM5) instead of the Touch:
+- Joint to joint, smoothed at 8 Hz, through a **joint-space CBF** (`so101_teleop/cbf.py`, Bloom et al. eq. 22):
+  the wall, the obstacles (gripper and forearm) and the joint limits. `cbf:=false` turns it off.
+- By default the leader is limp: the follower stops at a boundary but you feel nothing.
+- `leader_feedback:=true` makes the leader push back. A leader joint is pulled toward the follower while that
+  follower joint is stuck, whether blocked by contact or held at a boundary by the CBF. It is a soft spring
+  (servo P 8, capped at 15 % torque) that you can always overpower; free joints stay limp. Ported from the
+  position-position teleop in our `so101_isaac` repo. **Feasibility only: not yet tested with users.**
+- The follower takes over once the leader matches its pose within 0.3 rad on every joint: start with both folded.
+- The CHAI3D window opens without a Touch: ghost = the leader, solid = the real arm. `gui:=false` = no window.
 
 ## Paper demo (wall modes)
 
@@ -190,7 +285,7 @@ The paper's three conditions, then its main result. Same quick downward move eac
 ## Measure it
 
 ```powershell
-ros2 run so101_teleop wall_metrics    # second terminal; Ctrl+C = summary. table_gap_mm defaults to 15 (wall 1.5 cm up)
+ros2 run so101_teleop wall_metrics    # second terminal; Ctrl+C = summary. table_gap_mm = wall height above the tray (5 mm)
 ```
 
 Do the same quick downward move ~10× per setting (OFF, IMPEDANCE, then CBF at a few K/α), resting ~0.5 s at the
@@ -211,3 +306,9 @@ ros2 topic hz /follower/joint_states ; ros2 topic echo /leader/engaged ; ros2 to
 ```
 
 Windows quirks (Smart App Control, exit codes, `install\` vs `src\`) are in [PROGRESS.md](PROGRESS.md#gotchas).
+
+## Team
+
+James Belanger and Jatin Sikka, with Ann Majewicz Fey, for ME 384R Haptics and Teleoperated Systems,
+The University of Texas at Austin, Fall 2026. Built on [LeRobot](https://github.com/huggingface/lerobot) and the
+SO-101 arm, [CHAI3D](https://www.chai3d.org), and the [Hapkit](https://hapkit.stanford.edu).
