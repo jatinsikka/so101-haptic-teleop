@@ -23,8 +23,8 @@ grip lead are active.
 
 ## Files
 
-- `raw/S*_trials.csv`: one row per logged trial, written by `trial_logger.py`. The raw logs (90 MB) are not in git:
-  download `raw_logs_S1-S4.zip` from the repository's `study-data` release and unzip it here, as `analysis/raw/`.
+- `raw/S*_trials.csv`: one row per logged trial, written by `trial_logger.py`. The raw per-sample logs are
+  not public, to protect participant data; they are available from the authors on request.
 - `raw/S*_samples.csv`: every sample during a trial, about 100 Hz.
 - `participants.csv`: condition order, experimenter, prior human-machine-interface and VR experience
   (1 = none), posture, practice time, whether the session ran after the obstacle-jitter software update.

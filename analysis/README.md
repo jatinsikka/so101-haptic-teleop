@@ -7,7 +7,7 @@ This folder has no `package.xml` or `setup.py`, so `colcon build` ignores it.
 ## Run order
 
 Run from this folder (`cd analysis`). Each step reads the previous step's output. Steps 1, 2, 4 and 5 need the
-raw logs: download `raw_logs_S1-S4.zip` from the `study-data` release and unzip it here (`analysis/raw/`).
+per-sample raw logs, which are not public (available from the authors on request, into `analysis/raw/`).
 Without them, `analysis.py`, `figures.py` (Fig. 5) and `fig_setup.py` (Fig. 1) still run from the committed CSVs.
 
 | Step | Script | Reads | Writes |
