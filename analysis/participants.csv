@@ -1,0 +1,5 @@
+participant,order,experimenter,hmi_experience,vr_experience,operator_posture,practice_min,jitter_patch
+S1,C1-C2-C4-C3,James,1.0,1.0,standing,15-20,no (pre-patch)
+S2,C3-C4-C2-C1,James,1.0,2.0,standing,15-20,yes
+S3,C4-C1-C3-C2,James,1.0,1.0,standing,15-20,yes
+S4,C2-C3-C1-C4,Jatin,1.0,2.0,standing,,yes
