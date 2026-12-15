@@ -30,6 +30,11 @@ Parameters  rate_hz 100 | max_speed 3.0 rad/s | engage_tolerance_rad 0.3
             grip_speed_lead_ticks 60: cap on the speed part (James: up to 300 total). The goal is still that far
             ahead when the jaws hit, so it sets the impact squeeze: 50 + 60 ticks ~ 45% torque instead of ~100%.
             Max closing speed ~2.4 rad/s
+            leader_feedback false | true (SO-101 leader arm only): the leader pushes back. A leader joint is pulled
+            toward the follower while that follower joint is stuck (slower than feedback_stopped_rad_s 0.25) and
+            more than feedback_deadband_rad 0.08 from the leader. Stuck = blocked by contact or held at a boundary
+            by the CBF, so you feel both. Other joints stay limp. Publishes /leader/joint_commands (NaN = limp).
+            Ported from so101_isaac's real_imitation/haptic_teleop.py. Not yet tested with users
 """
 
 import time
@@ -45,6 +50,15 @@ from so101_teleop.arm import JOINTS, LIMITS, TICKS_PER_RAD, fine_timers
 
 GRIPPER = 5  # index of the gripper in JOINTS
 REST_POSE = [0.0, -1.72, 1.55, 1.27, -1.54, 0.38]  # folded, sitting on its base (read off the real arm)
+
+
+def feedback_goal(q_leader, q_follower, v_follower, deadband, stopped):
+    """Leader goals for leader_feedback (6, NaN = limp). A joint is pulled toward the follower only where the
+    follower is stuck and further than the deadband away. A lagging joint is still moving, so it never counts:
+    no drag on fast moves. The pull grows from 0 at the deadband edge (a soft spring, the servo's P gain)."""
+    gap = q_follower - q_leader
+    stuck = (np.abs(v_follower) < stopped) & (np.abs(gap) > deadband)
+    return np.where(stuck, q_leader + np.sign(gap) * (np.abs(gap) - deadband), np.nan)
 
 
 class Teleop(Node):
@@ -82,7 +96,12 @@ class Teleop(Node):
         self.leader_t = 0.0
         self.engaged = self.always_engaged
         self.follower = None      # (6,) real arm
+        self.follower_v = np.zeros(6)
         self.hapkit_grip = None
+        self.feedback = bool(self.declare_parameter("leader_feedback", False).value)
+        self.fb_deadband = float(self.declare_parameter("feedback_deadband_rad", 0.08).value)  # gravity sag ~0.075
+        self.fb_stopped = float(self.declare_parameter("feedback_stopped_rad_s", 0.25).value)
+        self.fb_limp = False      # last feedback message was all limp (don't repeat it)
         self.goal = None          # (6,) last goal sent
         self.active = False       # True between an accepted engage and the next release
         self.parking = False      # walking to rest_pose
@@ -97,12 +116,15 @@ class Teleop(Node):
         if self.cbf is not None:
             self.create_subscription(Float64MultiArray, "/perception/obstacles", self.on_obstacles, 10)
         self.pub = self.create_publisher(JointState, "/follower/joint_commands", 10)
+        if self.feedback:
+            self.pub_leader = self.create_publisher(JointState, "/leader/joint_commands", 10)
         self.add_on_set_parameters_callback(self.on_params)  # max_speed live (the tune window)
         self.create_timer(1.0 / self.rate_hz, self.loop)
         self.get_logger().info(f"teleop: max {self.max_step * self.rate_hz:.1f} rad/s per joint, "
                                f"gripper from {self.gripper_source}"
                                + (f" | CBF on (wall z {self.cbf.wall_z * 100:.1f} cm, alpha {self.cbf.alpha:.2f})"
-                                  if self.cbf else ""))
+                                  if self.cbf else "")
+                               + (" | leader feedback on" if self.feedback else ""))
 
     # ---- callbacks: store only
     def on_leader(self, msg):
@@ -120,7 +142,9 @@ class Teleop(Node):
         if all(j in q for j in JOINTS):
             self.follower = np.array([q[j] for j in JOINTS])
             if len(msg.velocity) == len(msg.name):
-                self.grip_v = dict(zip(msg.name, msg.velocity))[JOINTS[GRIPPER]]
+                v = dict(zip(msg.name, msg.velocity))
+                self.follower_v = np.array([v[j] for j in JOINTS])
+                self.grip_v = v[JOINTS[GRIPPER]]
 
     def on_obstacles(self, msg):
         """[id, x, y, r, z_top] per obstacle. Odd values (NaN, huge) are skipped."""
@@ -164,6 +188,7 @@ class Teleop(Node):
             if self.active:
                 self.get_logger().info("released (or Touch quiet): follower holds")
             self.active = False
+            self.send_feedback()  # leader limp
             if self.parking:
                 self.park()
             return  # otherwise send nothing: the follower holds its last goal
@@ -212,6 +237,24 @@ class Teleop(Node):
             pos = self.follower[GRIPPER]
             self.goal[GRIPPER] = np.clip(self.goal[GRIPPER], pos - lead, pos + lead)
         self.send(self.goal)
+        self.send_feedback()
+
+    def send_feedback(self):
+        """leader_feedback: pull stuck joints of the leader toward the follower; limp when not engaged."""
+        if not self.feedback:
+            return
+        if not self.active or self.leader is None or self.follower is None:
+            if self.fb_limp:
+                return
+            cmd, self.fb_limp = np.full(6, np.nan), True
+        else:
+            q_leader = np.append(self.leader, np.nan if self.leader_grip is None else self.leader_grip)
+            cmd = feedback_goal(q_leader, self.follower, self.follower_v, self.fb_deadband, self.fb_stopped)
+            if self.gripper_source != "leader":
+                cmd[GRIPPER] = np.nan  # the leader's handle isn't driving the gripper
+            cmd = np.clip(cmd, LIMITS[:, 0], LIMITS[:, 1])  # NaN stays NaN
+            self.fb_limp = False
+        self.send(cmd, self.pub_leader)
 
     def park(self):
         """One step toward the rest pose, slower than teleop."""
@@ -223,12 +266,13 @@ class Teleop(Node):
             self.parking = False
             self.get_logger().info("parked: safe to Ctrl+C")
 
-    def send(self, goal):
+    def send(self, goal, pub=None):
+        """6 joint goals, JOINTS order, to the follower (or another arm's joint_commands)."""
         msg = JointState()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.name = JOINTS
         msg.position = goal.tolist()
-        self.pub.publish(msg)
+        (pub or self.pub).publish(msg)
 
 
 def main():
