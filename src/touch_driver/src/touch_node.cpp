@@ -3,7 +3,7 @@
 //        /leader/engaged       deadman: teleop moves the follower only while true
 //        /touch/force          [fx, fy, fz] sent to the Touch [N] (touch frame)
 //                              (Float64MultiArray: Smart App Control blocks geometry_msgs' DLL)
-//        /touch/metrics        per follower state (50 Hz), for wall_metrics.py:
+//        /touch/metrics        per follower state (100 Hz), for wall_metrics.py and trial_logger:
 //                              [t s, mode 0 OFF/1 IMPEDANCE/2 CBF, engaged 0/1, cmd tip h m, real tip h m,
 //                               |F| N, K 1/s, alpha 1/s, CBF filter on 0/1, study condition 0-4,
 //                               obstacle clearance m (commanded arm, margin included, -1 = none)]

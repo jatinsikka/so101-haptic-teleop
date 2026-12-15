@@ -41,10 +41,10 @@ inline const char* mode_name(FixtureMode m) {
 // C4 = C3 on the arm; its grip feedback comes from the Hapkit side.
 inline const char* condition_name(int c) {
   switch (c) {
-    case 1: return "C1 unassisted";
-    case 2: return "C2 boundary, no force";
-    case 3: return "C3 boundary + force";
-    case 4: return "C4 full system (+ grip feedback)";
+    case 1: return "C1 Unassisted";
+    case 2: return "C2 Constraint (no force)";
+    case 3: return "C3 Boundary feedback";
+    case 4: return "C4 Full system (+ grip feedback)";
     default: return "custom";
   }
 }

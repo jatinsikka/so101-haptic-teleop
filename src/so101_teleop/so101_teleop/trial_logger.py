@@ -1,7 +1,7 @@
 """trial_logger -- records study trials, one key per trial, CSVs per participant.
 
     ros2 run so101_teleop trial_logger --participant P03 --order C2,C4,C1,C3
-    options: --trials 10 (per condition)  --out ~/so101_study  --table-gap-mm 15
+    options: --trials 10 (per condition)  --out ~/so101_study  --table-gap-mm 5
 
 Run it next to the teleop launch. Keys in THIS terminal:
   space   start a trial / end it as a success
@@ -36,8 +36,8 @@ from std_msgs.msg import Float64MultiArray
 
 from so101_teleop.arm import JOINTS
 
-CONDITIONS = {1: "C1 unassisted", 2: "C2 boundary, no force", 3: "C3 boundary + force",
-              4: "C4 full system (+ grip feedback)"}
+CONDITIONS = {1: "C1 Unassisted", 2: "C2 Constraint (no force)", 3: "C3 Boundary feedback",
+              4: "C4 Full system (+ grip feedback)"}
 TRIAL_FIELDS = ["run", "participant", "condition", "trial", "result", "started", "duration_s", "engaged_s",
                 "penetration_mm", "table_hits", "min_clearance_mm", "margin_entries", "peak_force_N",
                 "max_grip_load", "expected_condition",
@@ -281,7 +281,7 @@ def main():
     ap.add_argument("--order", default="", help="condition order for this participant, e.g. C2,C4,C1,C3")
     ap.add_argument("--trials", type=int, default=10, help="trials per condition")
     ap.add_argument("--out", default="~/so101_study", help="data folder (keep it outside the repo)")
-    ap.add_argument("--table-gap-mm", type=float, default=15.0, help="wall height above the table")
+    ap.add_argument("--table-gap-mm", type=float, default=5.0, help="wall height above the table (tray: 5 mm)")
     args = ap.parse_args(remove_ros_args(sys.argv)[1:])
     sys.stdout.reconfigure(line_buffering=True)
 

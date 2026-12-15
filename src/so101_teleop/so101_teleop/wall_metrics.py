@@ -1,9 +1,9 @@
 """wall_metrics -- measure how the REAL arm meets the virtual wall: OFF vs IMPEDANCE vs CBF.
 
     ros2 run so101_teleop wall_metrics                         # while touch_teleop runs; Ctrl+C = summary
-    ros2 run so101_teleop wall_metrics --ros-args -p table_gap_mm:=15.0
+    ros2 run so101_teleop wall_metrics --ros-args -p table_gap_mm:=5.0
 
-Reads /touch/metrics (from touch_driver, 50 Hz):
+Reads /touch/metrics (from touch_driver, 100 Hz):
   [t, mode 0 OFF/1 IMPEDANCE/2 CBF, engaged, cmd tip h, real tip h, |F|, K, alpha, CBF filter on]
   h = tool-tip height above the wall in metres (< 0 = below the wall). engaged = button 1 held.
 
@@ -36,7 +36,7 @@ MODES = ["OFF", "IMPEDANCE", "CBF"]
 class WallMetrics(Node):
     def __init__(self):
         super().__init__("wall_metrics")
-        self.table_gap = float(self.declare_parameter("table_gap_mm", 15.0).value) / 1000
+        self.table_gap = float(self.declare_parameter("table_gap_mm", 5.0).value) / 1000
         self.zone = float(self.declare_parameter("zone_mm", 20.0).value) / 1000
 
         stamp = time.strftime("%Y%m%d_%H%M%S")
