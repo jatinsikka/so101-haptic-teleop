@@ -5,7 +5,7 @@
   <version>0.2.0</version>
   <description>Geomagic Touch (through CHAI3D) as the SO-101 leader: Cartesian map with clutch, analytic IK, virtual wall, follower feedback, layered safety</description>
   <maintainer email="jsikka@utexas.edu">Jatin Sikka</maintainer>
-  <license>Apache-2.0</license>
+  <license>MIT</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 

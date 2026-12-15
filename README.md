@@ -312,3 +312,6 @@ Windows quirks (Smart App Control, exit codes, `install\` vs `src\`) are in [PRO
 James Belanger and Jatin Sikka, with Ann Majewicz Fey, for ME 384R Haptics and Teleoperated Systems,
 The University of Texas at Austin, Fall 2026. Built on [LeRobot](https://github.com/huggingface/lerobot) and the
 SO-101 arm, [CHAI3D](https://www.chai3d.org), and the [Hapkit](https://hapkit.stanford.edu).
+
+Our code is under the [MIT License](LICENSE). The SO-101 model in `so101_description` keeps its original
+Apache-2.0 license.
